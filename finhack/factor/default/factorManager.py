@@ -17,6 +17,23 @@ from runtime.constant import *
 from concurrent.futures import ThreadPoolExecutor,ProcessPoolExecutor, wait, ALL_COMPLETED
 import finhack.library.log as Log
 
+
+def _indicator_py_files(base_dir):
+    """递归收集指标目录下的全部 .py 模块（跳过 __pycache__ 与 __ 开头文件）。
+
+    【2026-12-18】指标目录是嵌套的（indicators/_common/x1d/*.py、indicators/cn_stock/x1d/*.py、
+    indicators/old/*.py），单层 os.listdir 拿不到它们；直接对子目录 open() 在 Windows 上
+    抛 PermissionError。返回 [(目录, 文件名), ...]。
+    """
+    out = []
+    for root, dirs, files in os.walk(base_dir):
+        dirs[:] = [d for d in dirs if d != '__pycache__']
+        for fn in sorted(files):
+            if fn.endswith('.py') and not fn.startswith('__'):
+                out.append((root, fn))
+    return out
+
+
 class factorManager:
     @staticmethod
     def loadFactorsAuto(matrix_list=[], vector_list=[], code_list=[], market='cn_stock', freq='1d',
@@ -623,14 +640,14 @@ class factorManager:
     def getIndicatorsList():
         return_fileds=[]
         path = INDICATORS_DIR
-        for subfile in os.listdir(path):
-            if not '__' in subfile:
+        for root, subfile in _indicator_py_files(path):
+            if subfile.endswith('.py'):
                 indicators=subfile.split('.py')
                 indicators=indicators[0]
                 function_name=''
                 code=''
                 find=False
-                with open(path+subfile) as filecontent:
+                with open(os.path.join(root, subfile), 'r', encoding='utf-8') as filecontent:
                     for line in filecontent:
                         if(line.strip()[0:1]=='#'):
                             code=code+"\n"+line
@@ -661,7 +678,7 @@ class factorManager:
                         
          
         path = CONFIG_DIR+"/factorlist/indicatorlist/"
-        with open(path+'all','w') as file_object:
+        with open(path+'all','w', encoding='utf-8') as file_object:
             file_object.write("\n".join(return_fileds))  
         
         #print("\n".join(return_fileds))

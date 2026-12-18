@@ -121,7 +121,6 @@ def _make_stdio_safe():
 
 def main():
     """主函数，处理命令行参数并启动框架"""
-    _ensure_utf8_mode()
     _make_stdio_safe()
     # 初始化核心类
     core = Core()
@@ -156,5 +155,18 @@ def main():
         # atexit.register(Utils.auto_exit)
         core.do_action()
 
-if __name__ == '__main__':
+
+def cli_main():
+    """命令行入口：先确保进程处于 UTF-8 模式，再跑 main()。
+
+    【2026-12-18】_ensure_utf8_mode 会带着 PYTHONUTF8=1 重启一次自己，所以它必须只挂在
+    「真正的命令行入口」上，不能放进 main()——main() 还会被库内代码与单测直接调用
+    （tests/test_oob_stop.py 就在进程内调 main() 断言 fork/pids 行为），在那里重执行会把
+    调用方的整个进程换掉。console_scripts 入口点与 `python -m` 两条命令行路径都走这里。
+    """
+    _ensure_utf8_mode()
     main()
+
+
+if __name__ == '__main__':
+    cli_main()

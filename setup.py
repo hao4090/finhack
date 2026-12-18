@@ -45,7 +45,9 @@ setup(
     # 使用entry_points替代scripts，避免pkg_resources弃用警告
     entry_points={
         'console_scripts': [
-            'finhack=finhack.core.command.finhack:main',
+            # cli_main 而非 main：命令行入口要先把进程切到 UTF-8 模式（Windows cp936 下
+            # open() 默认按 GBK 解 UTF-8 文件会炸）；main() 保持纯业务语义，供库内调用。
+            'finhack=finhack.core.command.finhack:cli_main',
         ],
     },
     # 依赖锁文件 requirements.txt 由 pip-compile（Python 3.12）生成，其中 numpy==2.2.3 等要求
