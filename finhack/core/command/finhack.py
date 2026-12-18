@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import locale
 import os
 import sys
 import multiprocessing
@@ -56,6 +57,51 @@ def _run_detached(core):
     return p.pid
 
 
+def _default_encoding_is_utf8():
+    """判断进程默认编码是不是 UTF-8（等价于 locale.getpreferredencoding(False)）。"""
+    try:
+        enc = locale.getpreferredencoding(False) or ''
+    except Exception:
+        return True
+    return enc.lower().replace('-', '').replace('_', '').startswith('utf')
+
+
+def _ensure_utf8_mode():
+    """在非 UTF-8 区域设置的 Windows 上，把整个进程切到 UTF-8 模式。
+
+    【2026-12-18】Windows 默认 ANSI 代码页是 cp936（GBK），于是所有没写 encoding= 的
+    open() 都用 GBK 去解 UTF-8 文件，直接炸 UnicodeDecodeError：
+        'gbk' codec can't decode byte 0x80 in position 89: illegal multibyte sequence
+    框架里有上百处 open()/read_csv() 没带 encoding（配置读取那一处已经显式 utf-8，
+    其余是行情/因子/缓存文件），逐个补 encoding 不现实——Python 只在解释器启动那一刻
+    读 PYTHONUTF8，进程内改 locale 对 open() 的默认编码无效（Windows 的
+    locale.getpreferredencoding 只认 ANSI 代码页）。
+
+    所以唯一可靠的做法是带着 PYTHONUTF8=1 重启一次自己。os.execv 在 Windows 不可用
+    （OSError errno 12），改用子进程转发退出码：父进程只负责等待，不做任何业务。
+    已经处于 UTF-8 模式（sys.flags.utf8_mode）或默认编码本来就是 UTF-8 时直接放行；
+    FINHACK_UTF8_REEXEC 是防重入的哨兵。
+    """
+    if getattr(sys.flags, 'utf8_mode', 0):
+        return
+    if os.environ.get('FINHACK_UTF8_REEXEC') == '1':
+        return
+    if _default_encoding_is_utf8():
+        return
+
+    env = dict(os.environ)
+    env['PYTHONUTF8'] = '1'
+    env['FINHACK_UTF8_REEXEC'] = '1'
+    argv = [sys.executable, '-m', 'finhack.core.command.finhack'] + sys.argv[1:]
+    try:
+        import subprocess
+        rc = subprocess.call(argv, env=env)
+    except Exception as e:
+        print(f"UTF-8 模式重启失败（{type(e).__name__}: {e}），按当前编码继续执行")
+        return
+    sys.exit(rc)
+
+
 def _make_stdio_safe():
     """stdout/stderr 编不了中文时（西文 Windows 控制台 cp1252、非 UTF-8 区域设置），把不可编码字符
     转成 \\uXXXX 而不是让 print 直接 UnicodeEncodeError——否则 finhack -h 都看不了。【2026-12-12】"""
@@ -75,6 +121,7 @@ def _make_stdio_safe():
 
 def main():
     """主函数，处理命令行参数并启动框架"""
+    _ensure_utf8_mode()
     _make_stdio_safe()
     # 初始化核心类
     core = Core()

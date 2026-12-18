@@ -12,6 +12,7 @@ import traceback
 
 from finhack.library.db import DB
 from finhack.library.data import get_data_interface
+from finhack.library.utils import Utils
 from runtime.constant import *
 from concurrent.futures import ThreadPoolExecutor,ProcessPoolExecutor, wait, ALL_COMPLETED
 import finhack.library.log as Log
@@ -74,11 +75,11 @@ class factorManager:
                 "exists": False
             }
             
-            # 转换日期格式
+            # 转换日期格式（兼容 YYYYMMDD 与 YYYY-MM-DD 两种入参；空值原样保留）
             if start_date is not None:
-                start_date = f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:8]}"
+                start_date = Utils.to_dash_date(start_date)
             if end_date is not None:
-                end_date = f"{end_date[:4]}-{end_date[4:6]}-{end_date[6:8]}"
+                end_date = Utils.to_dash_date(end_date)
             
             # only_exists 时走文件存在性检查（避免 1m 全市场全量加载 OOM）
             if only_exists:
@@ -172,9 +173,11 @@ class factorManager:
             if end_date == 'now':
                 end_date = datetime.datetime.now().strftime("%Y%m%d")
             
-            # 转换日期格式为YYYY-MM-DD
-            start_date_formatted = f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:8]}"
-            end_date_formatted = f"{end_date[:4]}-{end_date[4:6]}-{end_date[6:8]}"
+            # 转换日期格式为YYYY-MM-DD（兼容 YYYYMMDD 与 YYYY-MM-DD 两种入参）
+            #【2026-12-18】原来直接按 YYYYMMDD 硬切片，dashboard 传的 '2024-01-02' 被切成
+            #'2024--0-1-'，下游 pd.to_datetime 抛 Unknown datetime string format。
+            start_date_formatted = Utils.to_dash_date(start_date)
+            end_date_formatted = Utils.to_dash_date(end_date)
             
             # 获取数据接口
             data_interface = get_data_interface()
