@@ -573,6 +573,19 @@ class TushareSaver:
             Log.logger.error(traceback.format_exc())
             return False
 
+    @staticmethod
+    def _year_dir_has_data(year_dir):
+        """年份目录里是否真的有导出的 csv（只看目录是否存在会把空目录当成已导出）。"""
+        if not os.path.isdir(year_dir):
+            return False
+        try:
+            for name in os.listdir(year_dir):
+                if name.endswith('.csv'):
+                    return True
+            return False
+        except OSError:
+            return False
+
     def _process_codebased_data(self, table_name, dataname, column_mapping, time_format):
         """按年份处理codebased数据"""
         try:
@@ -586,8 +599,11 @@ class TushareSaver:
                 year_str = str(year)
                 year_dir = os.path.join(codebased_base_dir, year_str)
                 
-                # 如果不是当前年且目录已存在，则跳过
-                if year != self.current_year and os.path.exists(year_dir):
+                # 如果不是当前年且该年已经导出过（有文件），则跳过
+                # 【Windows 修复 2026-12-19】原来只看「目录存不存在」：一次失败的导出（写文件那步报错）
+                # 也会留下空目录，于是往后每次导出都把这几年当成「已导出」跳过——数据永远补不上。
+                # 现在按「目录里确实有 csv」判断，空目录一律重导。
+                if year != self.current_year and self._year_dir_has_data(year_dir):
                     Log.logger.info(f"年份 {year} 的codebased数据已存在，跳过处理")
                     continue
                     
