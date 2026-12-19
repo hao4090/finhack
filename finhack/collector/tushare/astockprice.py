@@ -1414,6 +1414,14 @@ class tsAStockPrice:
                     time.sleep(30)
                     continue
                 else:
+                    # 【v24 2026-12-19】旧接口 limit_list 对部分 token 已下线（报「请指定正确的接口名」）。
+                    # 原来这里对 2003~2020 每一天都打一次同样的错：4000+ 次无用的 API 调用 + 4000+ 条错误日志，
+                    # 而数据一条也拿不到（旧接口下线的数据本来就不存在）。识别到接口不可用就直接跳到新接口
+                    # 覆盖的起点 20210101。
+                    if current_api == 'limit_list' and ('接口' in str(e) or '权限' in str(e)):
+                        Log.logger.warning(f"limit_list: 旧接口不可用（{str(e)[:80]}），跳过 20210101 之前的数据")
+                        current_date = datetime.datetime.strptime('20210102', '%Y%m%d').date()
+                        continue
                     Log.logger.error(f"limit_list: 获取数据失败: {str(e)}")
                     # 继续处理下一天，而不是整体中断
             
