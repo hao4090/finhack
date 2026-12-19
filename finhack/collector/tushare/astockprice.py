@@ -15,6 +15,7 @@ import gc
 from finhack.library.db import DB
 from finhack.library.alert import alert
 from finhack.library.monitor import tsMonitor
+from finhack.library.db_adpter.sqlite_adapter import sqlite_safe_chunksize
 from finhack.collector.tushare.helper import tsSHelper
 import finhack.library.log as Log
 from runtime.constant import *
@@ -29,6 +30,9 @@ class tsAStockPrice:
     # 每个检查点文件的文件锁字典
     _file_locks = {}
     _file_locks_lock = threading.Lock()
+
+    # 已经建过 trade_date 索引的表（每进程一次，重复调用直接跳过）
+    _trade_date_index_done = set()
 
     # 确保目录存在
     try:
@@ -191,6 +195,32 @@ class tsAStockPrice:
         except Exception as e:
             Log.logger.warning(f"统计 {table} {trade_date} 的行数失败: {str(e)}")
             return None
+
+    @classmethod
+    def ensureTradeDateIndex(cls, table, db='default'):
+        """给行情表建 trade_date 索引（每进程每表只建一次）。
+
+        【v24 2026-12-19】行情采集原来从不建索引（财务采集器会调 tsSHelper.setIndex，行情不会），
+        而回补循环每个交易日都要执行 DELETE FROM {table} WHERE trade_date = '...'：没有索引就是
+        全表扫描，还长时间占着 SQLite 的写锁，别的采集线程全部排队等锁（日志里「获取数据库写入锁
+        超时(5分钟)」就是这么来的）。建索引后这个 DELETE 走索引。
+        """
+        key = f"{table}@{db}"
+        if key in cls._trade_date_index_done:
+            return
+        try:
+            rows = DB.select_to_list(
+                f"SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{table}' "
+                f"AND name='idx_{table}_trade_date'", db)
+            if not rows:
+                adapter = DB.get_adapter(db)
+                if adapter is None:
+                    return
+                adapter.exec_sql(f"CREATE INDEX IF NOT EXISTS idx_{table}_trade_date ON {table} (trade_date)")
+                Log.logger.info(f"为行情表 {table} 创建 trade_date 索引")
+            cls._trade_date_index_done.add(key)
+        except Exception as e:
+            Log.logger.warning(f"为行情表 {table} 创建 trade_date 索引失败（下次写入时重试）: {str(e)}")
 
     @classmethod
     def get_checkpoint_path(cls, api, table):
@@ -535,6 +565,7 @@ class tsAStockPrice:
 
                             Log.logger.info(f"{api}: 写入第 {i+1}/{total_chunks} 批数据，{len(chunk_df)} 条到 {table} 表")
                             DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
+                            tsAStockPrice.ensureTradeDateIndex(table, db)
 
                         except Exception as chunk_error:
                             Log.logger.error(f"{api}: 写入第 {i+1}/{total_chunks} 批数据失败: {str(chunk_error)}")
@@ -754,9 +785,9 @@ class tsAStockPrice:
                             attempt_info = f"第{write_attempt + 1}次尝试" if write_attempt > 0 else ""
                             Log.logger.info(f"开始原子性写入 {len(df)} 条日线数据到 {table} 表，日期：{current_start_str} {attempt_info}")
                             
-                            # 计算合适的chunksize，考虑SQLite的999参数限制
-                            # 对于8列数据：999 ÷ 8 = 124，为保险起见使用100
-                            safe_chunk_size = max(100, min(999 // max(len(df.columns), 1), 1000))
+                            # 计算合适的chunksize，考虑SQLite的参数变量上限
+                            # 按运行时实际上限算（SQLite 3.32 起是 32766，不是 999）
+                            safe_chunk_size = sqlite_safe_chunksize(len(df.columns))
                             chunk_size = min(safe_chunk_size, len(df))
                             
                             # 判断是否会触发详细分批日志
@@ -768,6 +799,7 @@ class tsAStockPrice:
                                 Log.logger.info(f"📊 单批写入模式：chunksize={chunk_size}（列数={len(df.columns)}，安全值={safe_chunk_size}）→ 表 {table}")
                             
                             DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=chunk_size)
+                            tsAStockPrice.ensureTradeDateIndex(table, db)
                             write_success = True
                             
                             # 显示重试成功信息
@@ -1035,6 +1067,7 @@ class tsAStockPrice:
                         
                         Log.logger.info(f"写入第 {i+1}/{total_chunks} 批周线数据，{len(chunk_df)} 条到 {table} 表")
                         DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
+                        tsAStockPrice.ensureTradeDateIndex(table, db)
                     
                     Log.logger.info(f"日期 {current_start_str} 数据写入完成，共 {len(df)} 条")
                     actual = tsAStockPrice._count_rows(table, current_start_str, db)
@@ -1177,6 +1210,7 @@ class tsAStockPrice:
                         
                         Log.logger.info(f"写入第 {i+1}/{total_chunks} 批月线数据，{len(chunk_df)} 条到 {table} 表")
                         DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
+                        tsAStockPrice.ensureTradeDateIndex(table, db)
                     
                     Log.logger.info(f"日期 {current_start_str} 数据写入完成，共 {len(df)} 条")
                     actual = tsAStockPrice._count_rows(table, current_start_str, db)
@@ -1270,6 +1304,7 @@ class tsAStockPrice:
                     
                     # 写入数据库
                     DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+                    tsAStockPrice.ensureTradeDateIndex(table, db)
                     Log.logger.info(f"单日期修复数据写入完成，日期: {target_date}，共 {len(df)} 条")
                     return True
                 else:
@@ -1366,6 +1401,7 @@ class tsAStockPrice:
                     # 写入数据库
                     Log.logger.info(f"limit_list: 写入 {len(df)} 条数据到表 {table}, 日期: {current_date_str}")
                     DB.safe_to_sql(df, table, db, index=False, if_exists='append', chunksize=5000)
+                    tsAStockPrice.ensureTradeDateIndex(table, db)
                 else:
                     Log.logger.warning(f"limit_list: 日期 {current_date_str} 未获取到数据")
             
@@ -1479,6 +1515,7 @@ class tsAStockPrice:
                                 chunk_df = df.iloc[start_idx:end_idx].copy()  # 创建明确的副本
                                 
                                 DB.safe_to_sql(chunk_df, table, db, index=False, if_exists='append', chunksize=5000)
+                                tsAStockPrice.ensureTradeDateIndex(table, db)
                                 Log.logger.info(f"日期 {current_date_str} 市场类型 {market_type} 写入第 {i+1}/{total_chunks} 批数据，{len(chunk_df)} 条港股通十大成交股数据")
                             
                             Log.logger.info(f"日期 {current_date_str} 市场类型 {market_type} 写入 {len(df)} 条港股通十大成交股数据")
