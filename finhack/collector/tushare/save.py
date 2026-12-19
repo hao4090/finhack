@@ -309,8 +309,9 @@ class TushareSaver:
                 df.rename(columns={'trade_date': 'date'}, inplace=True)
             
             # 保存数据到CSV
-            self._save_csv(df, output_file, header=True)
-            
+            if not self._save_csv(df, output_file, header=True):
+                return False
+
             Log.logger.info(f"已保存复权因子数据到 {output_file}")
             return True
             
@@ -378,8 +379,9 @@ class TushareSaver:
                     processed_df['exchange'] = config['add_exchange']
                 
                 # 保存数据到CSV
-                self._save_csv(processed_df, output_file, header=True)
-                
+                if not self._save_csv(processed_df, output_file, header=True):
+                    continue
+
                 Log.logger.info(f"已保存交易日历数据到 {output_file}")
             
             return True
@@ -420,8 +422,9 @@ class TushareSaver:
                 df.rename(columns={'ts_code': 'code'}, inplace=True)
             
             # 保存数据到CSV
-            self._save_csv(df, output_file, header=True)
-            
+            if not self._save_csv(df, output_file, header=True):
+                return False
+
             Log.logger.info(f"已保存数据到 {output_file}")
             return True
             
@@ -635,10 +638,11 @@ class TushareSaver:
                     # 等待所有任务完成
                     for future in concurrent.futures.as_completed(futures):
                         try:
-                            future.result()
-                            processed_count += 1
-                            if processed_count % 100 == 0:
-                                Log.logger.info(f"已处理 {processed_count}/{total_codes} 个代码")
+                            # _save_csv 失败时返回 False（不再抛异常）——不检查返回值会把失败计成成功
+                            if future.result():
+                                processed_count += 1
+                                if processed_count % 100 == 0:
+                                    Log.logger.info(f"已处理 {processed_count}/{total_codes} 个代码")
                         except Exception as e:
                             Log.logger.error(f"保存文件时发生错误: {str(e)}")
                 
@@ -707,8 +711,9 @@ class TushareSaver:
                 
                 # 保存数据
                 #self._save_csv(day_df, source_file)
-                self._save_csv(day_df, merged_file)
-                
+                if not self._save_csv(day_df, merged_file):
+                    continue
+
                 Log.logger.info(f"已保存 {date} 的timebased数据到 {source_file}")
                 
         except Exception as e:
@@ -856,7 +861,10 @@ class TushareSaver:
             return pd.DataFrame()
     
     def _save_csv(self, df, filepath, sort=False, sort_by=None, header=False):
-        """优化的保存CSV文件方法（原子写：tmp→fsync→os.replace）"""
+        """优化的保存CSV文件方法（原子写：tmp→fsync→os.replace）
+
+        返回 True=已落盘；False=失败（失败会记 ERROR，日志里不再打「已保存」）。
+        """
         import tempfile
         try:
             # 避免修改原始数据
@@ -872,10 +880,18 @@ class TushareSaver:
             try:
                 os.close(fd)
                 df.to_csv(tmp, index=False, header=header)
-                with open(tmp, 'rb') as f:
-                    os.fsync(f.fileno())
+                # 【Windows 修复 2026-12-19】原来用 open(tmp,'rb') 再 os.fsync：Windows 的 fsync 需要写权限，
+                # 只读句柄直接报 [Errno 9] Bad file descriptor —— 结果 collector save 在 Windows 上导出的每一个
+                # 行情 / 财务 CSV 都没落盘（还照样打「已保存数据到 …」，看日志以为成功了）。
+                # 改成 'rb+'（带写权限）再 fsync；fsync 只是尽力而为，失败也不该让整个导出失败。
+                try:
+                    with open(tmp, 'rb+') as f:
+                        os.fsync(f.fileno())
+                except OSError as fsync_error:
+                    Log.logger.warning(f"fsync 失败（不影响文件内容）: {str(fsync_error)}")
                 os.chmod(tmp, 0o644)  # mkstemp默认0600, 改0644让回测等其它用户可读
                 os.replace(tmp, filepath)
+                return True
             except Exception:
                 try:
                     os.remove(tmp)
@@ -886,6 +902,7 @@ class TushareSaver:
         except Exception as e:
             Log.logger.error(f"保存文件 {filepath} 时发生错误: {str(e)}")
             Log.logger.error(traceback.format_exc())
+            return False
  
 # 为了向后兼容，保留这个函数
 def save_tushare_data():
