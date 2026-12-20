@@ -101,3 +101,45 @@ def test_cli_min_commission_overrides_market_default():
     tc, settings = _tc_after_market_defaults('us_stock', cli={'min_commission': 5.0})
     assert settings['min_commission'] == 5.0
     assert tc._calculate_commission(200.0, Side.BUY, 'AAPL') == 5.0
+
+
+def test_cn_fund_does_not_pay_stock_stamp_duty():
+    """ETF 不交印花税：cn_fund 的印花税取 0，不被 A 股 conf 税率套走。
+
+    背景：conf 里的税率习惯是 A 股口径（卖出印花税 0.1%）。ETF 回测沿用这档税率，
+    6 年回测被多收 3.6 万印花税（约 4 个百分点的收益）。CLI 显式传参仍最优先。
+    """
+    _, settings = _tc_after_market_defaults('cn_fund')
+    assert settings['close_tax'] == 0.0
+    assert settings['open_tax'] == 0.0
+
+
+def test_cn_fund_keeps_conf_slippage_assumption():
+    """滑点是**假设**不是事实：conf 设了就尊重，不被市场默认静默改掉。
+
+    背景：项目 args.conf 里 slip=0.005（模板默认），cn_fund 市场默认是 0.001。
+    9200 万成交额上这 0.4% 差出 44 个百分点的收益——属于项目自己的假设，
+    要改请显式传 slip，不要框架替用户换。conf 的值经 args 进来（settings 初始化时读），
+    _apply_market_defaults 不得用市场默认覆盖它。
+    """
+    from argparse import Namespace
+
+    from conftest import _make_context
+    from finhack.trader.backtest.backtest_trader import BacktestTrader
+    ctx = _make_context('cn_fund', '1d', 100000)
+    ctx['settings']['slip_value'] = 0.005          # settings 初始化时来自 conf
+    dummy = Namespace(context=ctx, args=Namespace(_cmdline_args={}, slip=0.005))
+    BacktestTrader._apply_market_defaults(dummy, 'cn_fund')
+    assert ctx['settings']['slip_value'] == 0.005  # 没被市场默认的 0.001 覆盖
+
+
+def test_cn_stock_keeps_conf_fee_habits():
+    """A 股现货保留 conf 费率习惯（向后兼容）：卖出印花税 0.1%。"""
+    _, settings = _tc_after_market_defaults('cn_stock')
+    assert settings['close_tax'] == 0.001
+
+
+def test_cli_close_tax_still_wins_for_cn_fund():
+    """CLI 显式传参最高优先：cn_fund 想收印花税时也能收。"""
+    _, settings = _tc_after_market_defaults('cn_fund', cli={'close_tax': 0.001})
+    assert settings['close_tax'] == 0.001

@@ -444,10 +444,10 @@ class BacktestTrader:
         # trader.conf 的 A 股费率被套用到所有市场——期货误收 0.1% 印花税、佣金按
         # 万3 收（实测 bugverify v3：ZN2611 平仓 tax=50.21），市场费率个性化全部失效。
         # 兼容性：cn 系市场保留 conf 覆盖（A 股项目的 conf 费率习惯）；非 cn 市场
-        # 一律用市场默认，除非 CLI 显式传参。
+        # 一律用市场默认，除非 CLI 显式传参。唯一例外是印花税：市场默认明确不收税的
+        # 市场（ETF / 可转债 / 指数）不吃 A 股税率（见循环内的 no_tax_market）。
         cmdline_args = getattr(self.args, '_cmdline_args', {}) or {}
-        # conf 费率兼容仅限 A 股现货类市场；期货/港美/crypto 的 conf 默认
-        # （A 股口径）本身就是本次修复的对象，一律用市场默认
+        # conf 费率兼容范围：cn 系市场（除 cn_future）保留 conf 覆盖（A 股项目的 conf 费率习惯）
         cn_family = str(market).startswith('cn_') and market != 'cn_future'
         args_dict = self.args.__dict__
         fees = cfg.get('fees', {})
@@ -459,7 +459,15 @@ class BacktestTrader:
                 continue  # CLI 显式传参最优先，不被覆盖
             if fee_key not in fees:
                 continue
-            if cn_family and cli_key in args_dict and args_dict.get(cli_key) is not None:
+            # 【印花税单项修正】市场默认明确「不收税」的市场（cn_fund ETF / cn_cb 可转债 /
+            # cn_index 指数）不吃 conf 里的 A 股税率——conf 的 0.1% 是卖出印花税，
+            # 这三个市场本来就不交，套上去是事实错误（cn_fund 实测 6 年回测多收 3.6 万，
+            # 约 4 个百分点的收益）。滑点/佣金是**假设**不是事实，conf 设了就尊重用户的选择，
+            # 不静默改（cn_fund 的滑点 0.5% vs 市场默认 0.1%，在 9200 万成交额上差 44 个点）。
+            no_tax_market = (fee_key in ('open_tax', 'close_tax')
+                              and fees.get('open_tax', 0) == 0 and fees.get('close_tax', 0) == 0)
+            if (cn_family and not no_tax_market
+                    and cli_key in args_dict and args_dict.get(cli_key) is not None):
                 continue  # cn 系市场保留 conf 默认（向后兼容）
             settings[fee_key] = fees[fee_key]
 
