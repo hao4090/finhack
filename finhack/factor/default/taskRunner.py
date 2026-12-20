@@ -440,6 +440,17 @@ class taskRunner:
         indicator_list = indicatorEngine.getIndicatorList(args.market,args.freq,task_list)
         alpha_list = alphaEngine.get_alpha_list(args.market,args.freq,task_list)
 
+        # 【2026-12-20 走查 B26】`factor run codes=...` 之前只被 factor init 认，
+        # taskRunner 这里从来没把它传给引擎 —— 于是无论命令行写不写 codes，
+        # computeIndicatorBatch / computeAlphaBatch 都拿默认 code_list=[]，
+        # 引擎按「全市场」加载依赖：一个 (因子 × 区间) 要开 5400+ 只 × 2 年 × 3 字段 ≈ 3 万个小 pkl，
+        # 744 只的活被放大成 7 倍以上。CLI 帮助里写着「codes: 只算这些标的」，这里补上传参。
+        # 不写 codes 时仍然是 code_list=None（全市场），行为不变。
+        _codes_arg = [c for c in str(getattr(args, 'codes', '') or '').replace(',', ' ').split() if c]
+        _code_list = _codes_arg or None
+        if _codes_arg:
+            print(f"[factor] 只算指定的 {len(_codes_arg)} 个标的", flush=True)
+
         # 【2026-12-12 走查 B53】清单里的指标一条都解析不到时，原来各打印一句 wrong indicator_name 就被丢掉，
         # 引擎只算那组虚拟基础字段，命令行照样退出码 0、0 产出（典型：把公式清单放进了 indicatorlist/ 目录）。
         # 现在开算之前先分出「解析得到 / 解析不到」：全部解析不到 → 指引并非零退出；部分解析不到 → 提示后继续。
@@ -475,7 +486,7 @@ class taskRunner:
         # 带指标任务的清单保持原顺序（指标可能正好产出基础字段，算完再查）。
         if alpha_list and not resolved:
             _guard_base_fields()
-        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        indicatorEngine.computeIndicatorBatch(args.market,args.freq,indicator_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'),code_list=_code_list or [])
         if alpha_list and resolved:
             _guard_base_fields()
 
@@ -503,7 +514,7 @@ class taskRunner:
                 print(f"【finhack】提示：{len(_miss)} 个指标在本次区间内没有落盘（缺数据源或计算失败，看上面的日志）："
                       f"{', '.join(_miss[:10])}{'…' if len(_miss) > 10 else ''}", file=sys.stderr, flush=True)
         # 保持原样：无条件调用（空清单由 computeAlphaBatch 自己处理）
-        results = alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'))
+        results = alphaEngine.computeAlphaBatch(args.market,args.freq,alpha_list,start_date=args.start_date,end_date=args.end_date,process_num=getattr(args,'process_num','auto'),code_list=_code_list or [])
         # 【走查 B16 2026-12-14】公式失败要有汇总：原来每条失败的公式只在日志里各刷几行 ERROR、进程 exit 0——
         # 生产 29 条未实现算子的公式每次重算都失败，没人看得见。现在按原因类别汇总到 stderr；
         # 部分失败仍 exit 0（生产的 alpha 清单里长期有几条未实现公式，不 让 update_all 天天红），全部失败 exit 3。

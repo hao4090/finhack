@@ -279,7 +279,13 @@ class DataInterface:
             cache_config: 缓存配置
         """
         self.project_path = project_path
-        self.data_dir = os.path.join(project_path, 'data')
+        # 【2026-12-20 走查 B27】数据根目录用 runtime.constant 的 DATA_DIR，
+        # 不再用 project_path + '/data' 拼。原来这里无视 DATA_DIR 常量，
+        # 于是把「因子库放在另一块盘」这件事完全堵死：constant.conf 里改 DATA_DIR
+        # 对数据接口没有任何影响（market / factors / reference 全在 project 下）。
+        # DATA_DIR 默认就是 <project>/data/（constant.conf 写死），所以默认行为不变；
+        # 改了 constant.conf 的 DATA_DIR 才会真的换位置。
+        self.data_dir = DATA_DIR
         
         # 数据路径配置
         self.market_data_dir = os.path.join(self.data_dir, 'market')

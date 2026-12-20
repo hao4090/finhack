@@ -114,7 +114,11 @@ class DataCenter:
         self.data_interface = get_data_interface(project_path)
         
         # 保持向后兼容性的属性
-        self.base_data_dir = os.path.join(project_path, 'data')
+        # 【2026-12-20 走查 B27】跟 library/data.py 的 DataInterface 保持同一口径：
+        # 数据根目录取统一数据接口解析出来的 data_dir（constant.conf 里的 DATA_DIR，可改），
+        # 不再用 project_path + '/data' 拼。默认 DATA_DIR 就是 <project>/data/，行为不变。
+        self.base_data_dir = getattr(self.data_interface, 'data_dir',
+                                     os.path.join(project_path, 'data'))
         self.market_data_dir = os.path.join(self.base_data_dir, 'market')
         self.factors_data_dir = os.path.join(self.base_data_dir, 'factors')
         self.reference_data_dir = os.path.join(self.base_data_dir, 'market', 'reference')
