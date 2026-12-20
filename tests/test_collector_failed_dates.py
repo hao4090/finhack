@@ -134,6 +134,29 @@ class TestWeeklyMonthly:
         assert [r[1] for r in _table(project, table)] == [D0] * 3       # 今天的照常写（检查点日的旧数据按既有逻辑先删、等重采）
 
 
+class TestClearGap:
+    """【B84 补充 2026-12-20】缺口解除后本轮的第一个缺口变量要一起清掉。
+
+    原来 clear_failure 只清文件里的失败计数，本轮的 first_gap 局部变量一直留着 →
+    某天失败过一次之后，本轮余下的日子全都不再推检查点（哪怕那天后来补到了）。
+    实测：daily 的检查点卡在 20070510，而库里的数据已经到 2026-09。
+    """
+
+    def test_clear_gap_resets_first_gap_when_the_gap_day_is_filled(self, project, monkeypatch):
+        from finhack.collector.tushare.astockprice import tsAStockPrice
+        first_gap = tsAStockPrice.register_failed_day('daily', TABLE, D1, None, '取数失败')
+        assert first_gap == D1
+        assert tsAStockPrice._load_failed_dates().get(f'daily_{TABLE}') == {D1: 1}
+        assert tsAStockPrice.clear_gap('daily', TABLE, D1, first_gap) is None
+        assert tsAStockPrice._load_failed_dates().get(f'daily_{TABLE}', {}) == {}
+
+    def test_clear_gap_keeps_other_gap_untouched(self, project, monkeypatch):
+        """清的不是缺口日本身时，first_gap 不变（别把别的缺口放过去）。"""
+        from finhack.collector.tushare.astockprice import tsAStockPrice
+        first_gap = tsAStockPrice.register_failed_day('daily', TABLE, D1, None, '取数失败')
+        assert tsAStockPrice.clear_gap('daily', TABLE, D0, first_gap) == D1
+
+
 class TestNoFcntl:
     def test_checkpoint_works_without_fcntl(self, project, monkeypatch):
         """W3：模拟 Windows——模块里 fcntl 为 None，检查点照常读写、不抛错。"""

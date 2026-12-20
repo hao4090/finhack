@@ -130,6 +130,20 @@ class tsAStockPrice:
         else:
             tsAStockPrice.save_checkpoint(api, table, date_str)
 
+    @staticmethod
+    def clear_gap(api, table, date_str, first_gap):
+        """这一天写成功了：清掉失败计数；如果它正是本轮的第一个缺口，缺口同时解除，检查点可以继续前移。
+
+        【B84 补充 2026-12-20】原来只 clear_failure 清文件里的计数，本轮的 first_gap 局部变量
+        一直留着 → 某天失败过一次之后，本轮余下的日子全都不再推检查点（哪怕那天后来补到了、
+        数据其实已经在库里）。实测：daily 的检查点卡在 20070510，而库里的数据已经到 2026-09，
+        下一轮运行要从 2007 年重新采一遍（十几小时白跑）。
+        """
+        tsAStockPrice.clear_failure(api, table, date_str)
+        if first_gap is not None and first_gap == date_str:
+            return None
+        return first_gap
+
     @classmethod
     def _get_file_lock(cls, checkpoint_path):
         """获取指定检查点文件的文件锁"""
@@ -592,7 +606,7 @@ class tsAStockPrice:
                     if 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
                         # 【v19 R1】与 daily() 同一套失败日规则：这一天写成功了就清掉失败计数；
                         # 本轮还有没拿到的日子（first_gap）时检查点不越过它
-                        tsAStockPrice.clear_failure(api, table, current_start_str)
+                        first_gap = tsAStockPrice.clear_gap(api, table, current_start_str, first_gap)
                         if first_gap is None:
                             max_date = df['trade_date'].max()
                             # 确保使用正确的API名称保存检查点
@@ -913,7 +927,7 @@ class tsAStockPrice:
                     
                     # ⭐ 改进：只有在数据完整且写入成功后才保存检查点
                     if target_date is None and 'trade_date' in df.columns and not df.empty and not checkpoint_blocked:
-                        tsAStockPrice.clear_failure("daily", table, current_start_str)
+                        first_gap = tsAStockPrice.clear_gap("daily", table, current_start_str, first_gap)
                         if first_gap is None:
                             max_date = df['trade_date'].max()
                             tsAStockPrice.save_checkpoint("daily", table, max_date)
@@ -1080,7 +1094,7 @@ class tsAStockPrice:
                 
                 # 每天的数据处理完后，保存检查点（这一天没写对就不保存；【B84】前面还有没拿到的日子也不越过）
                 if not checkpoint_blocked:
-                    tsAStockPrice.clear_failure("weekly", table, current_start_str)
+                    first_gap = tsAStockPrice.clear_gap("weekly", table, current_start_str, first_gap)
                     if first_gap is None:
                         tsAStockPrice.save_checkpoint("weekly", table, current_start_str)
             except Exception as e:
@@ -1223,7 +1237,7 @@ class tsAStockPrice:
                 
                 # 每天的数据处理完后，保存检查点（这一天没写对就不保存；【B84】前面还有没拿到的日子也不越过）
                 if not checkpoint_blocked:
-                    tsAStockPrice.clear_failure("monthly", table, current_start_str)
+                    first_gap = tsAStockPrice.clear_gap("monthly", table, current_start_str, first_gap)
                     if first_gap is None:
                         tsAStockPrice.save_checkpoint("monthly", table, current_start_str)
             except Exception as e:
