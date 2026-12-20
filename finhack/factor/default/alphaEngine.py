@@ -1136,7 +1136,7 @@ class alphaEngine():
                 # FINHACK_FACTOR_FORCE=1 时两个区间的跳过都关闭（见 factorManager.skipDisabled）。
                 if not is_last_range and not factorManager.skipDisabled():
                     should_skip = True
-                    factor_info = factorManager.inspectFactor(alpha_name, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True)
+                    factor_info = factorManager.inspectFactor(alpha_name, market=market, freq=freq,start_date=range_start, end_date=range_end,only_exists=True, code_list=code_list)
                     if not factor_info["exists"]:
                         should_skip = False
                         Log.logger.debug(f"Alpha因子 {alpha_name} 在时间区间 {range_start}-{range_end} 不存在，需要计算")

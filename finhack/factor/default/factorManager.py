@@ -63,7 +63,7 @@ class factorManager:
             matrix_list, codes, market, freq, start_date, end_date, chunk_size)
 
     @staticmethod
-    def inspectFactor(factor_name, factor_type="matrix", market='cn_stock', freq='1m', start_date=None, end_date=None, only_exists=False):
+    def inspectFactor(factor_name, factor_type="matrix", market='cn_stock', freq='1m', start_date=None, end_date=None, only_exists=False, code_list=None):
         """
         检查因子的基本信息，包括开始日期、结束日期、文件大小和代码数量
         
@@ -75,6 +75,11 @@ class factorManager:
             start_date: 开始日期，格式为"YYYYMMDD"，None表示不限制开始日期
             end_date: 结束日期，格式为"YYYYMMDD"，None表示不限制结束日期
             only_exists: 是否只检查存在性
+            code_list: 指定标的列表。给了就按「每只标的都要有这个因子」判定存在性；
+                不给时保持旧口径（区间里任意一只标的有这个因子就算存在）。
+                【2026-12-20 走查 B28】旧口径是区间级的：只算 744 只标的时，
+                只要有 1 只标的存过这个因子的文件，整个区间对全部 744 只都判「已存在 → 跳过」，
+                另外 743 只永远拿不到这个因子，且没有任何日志提示。限定标的池算因子时必须按标的判。
             
         返回:
             包含因子信息的字典，如不存在则返回None
@@ -109,6 +114,16 @@ class factorManager:
                                  for y in range(y1, y2 + 1)]
                 else:
                     year_dirs = [os.path.join(DATA_DIR, 'factors', factor_type, market, freq, '*')]
+                if code_list:
+                    # 按标的判：每个 (年, 标的) 都要有这个因子的文件才算存在
+                    for yd in year_dirs:
+                        for code in code_list:
+                            cdir = os.path.join(yd, str(code))
+                            if not (os.path.exists(os.path.join(cdir, f"{factor_name}.pkl"))
+                                    or os.path.exists(os.path.join(cdir, f"{factor_name}_0.pkl"))):
+                                return result          # 缺一只 -> 判为不存在，让引擎去补算
+                    result["exists"] = True
+                    return result
                 for yd in year_dirs:
                     for pat in (f"{factor_name}.pkl", f"{factor_name}_0.pkl"):
                         if glob.glob(os.path.join(yd, '*', pat)):
