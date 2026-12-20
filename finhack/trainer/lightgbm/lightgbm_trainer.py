@@ -14,6 +14,43 @@ from finhack.factor.default.factorManager import factorManager
 from finhack.trainer.trainer import Trainer, warn_empty_pred
 
 
+def parse_processors_arg(raw):
+    """把命令行 / 配置里的 processors 值解析成 processor 链。
+
+    写法（逗号分隔，按顺序执行）：
+        processors=cs_mad,cs_zscore
+        processors=cs_mad,{"name":"cs_ranknorm"}
+    返回 None 表示「不做任何预处理」——start_train 里 processors 为空时 hash 不变，
+    老模型的缓存命中不受影响。
+
+    【M5-D 补 CLI 透传】原来 processors 只能在 Python API（start_train / search.py /
+    rolling.py）里传，`finhack trainer run` 命令行用不上；截面选股模型却离不开它
+    （alpha101 是原始值，跨股票量纲差异会主导树的分裂）。这里补上透传，默认空 = 行为不变。
+    """
+    if raw is None or raw == '':
+        return None
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = [p.strip() for p in str(raw).split(',') if p.strip()]
+    out = []
+    for item in items:
+        if isinstance(item, (dict,)):
+            out.append(item)
+            continue
+        s = str(item).strip()
+        if not s:
+            continue
+        if s.startswith('{'):
+            try:
+                out.append(json.loads(s))
+                continue
+            except Exception:
+                pass
+        out.append(s)
+    return out or None
+
+
 class LightgbmTrainer(Trainer):
 
     # LINEX 非对称损失默认参数：L(Δ)=b·(e^{aΔ}−aΔ−1), Δ=ŷ−y
@@ -78,7 +115,8 @@ class LightgbmTrainer(Trainer):
             label=getattr(args, 'label', 'abs'), shift=int(args.shift),
             param=json.loads(args.param) if getattr(args, 'param', '') else {},
             loss=getattr(args, 'loss', 'ds'), filter_name=getattr(args, 'filter_name', ''),
-            replace=getattr(args, 'replace', False))
+            replace=getattr(args, 'replace', False),
+            processors=parse_processors_arg(getattr(args, 'processors', '')))
 
     def start_train(self, market='cn_stock', freq='1d', start_date='20000101', valid_date="20080101",
                     end_date='20100101', matrix_list=[], vector_list=[], label='abs', shift=10,
