@@ -2113,7 +2113,45 @@ class DataInterface:
                 logger.warning(f"读取或处理因子文件失败 {factor_file}: {e}")
             return None
 
+        def _read_code_block(job):
+            """读一只股票在一年里的所有因子，拼成一块 (time,code) 表。
+
+            为什么按代码聚成一块而不是「每个因子一个 DataFrame」：
+            30 个因子 × 744 只 × 13 年 = 32.9 万个小 DataFrame，pandas 每个帧的固定开销
+            （约 8~10KB）加起来就是 2~3GB 纯开销——加载阶段先把内存吃光再崩。
+            按代码聚成 9672 块后，同样的数据只多几 MB 开销。
+            """
+            code, stock_path, file_map = job
+            cols = {}
+            for factor_name, factor_file in file_map.items():
+                try:
+                    with open(factor_file, 'rb') as f:
+                        factor_series = pickle.load(f)
+                except Exception as e:
+                    logger.warning(f"读取或处理因子文件失败 {factor_file}: {e}")
+                    continue
+                if not (isinstance(factor_series, pd.Series) and not factor_series.empty):
+                    continue
+                if hasattr(factor_series.index, 'tz') and factor_series.index.tz is not None:
+                    factor_series.index = factor_series.index.tz_localize(None)
+                else:
+                    factor_series.index = pd.to_datetime(factor_series.index)
+                filtered_series = factor_series[(factor_series.index >= start_dt) & (factor_series.index <= end_dt)]
+                if not filtered_series.empty:
+                    cols[factor_name] = filtered_series
+            if not cols:
+                return None
+            try:
+                df = pd.DataFrame(cols)          # 不同因子的时间轴会自动外连接对齐
+            except Exception as e:
+                logger.warning(f"因子按代码拼接失败 {code}: {e}")
+                return None
+            df['code'] = code
+            df = df.reset_index().rename(columns={'index': 'time'})
+            return df.set_index(['time', 'code'])
+
         jobs = []
+        code_jobs = []
         # 按年份和股票代码收集要读的文件
         for year in range(start_year, end_year + 1):
             factor_base_path = os.path.join(self.factors_data_dir, 'matrix', market, freq, str(year))
@@ -2132,6 +2170,7 @@ class DataInterface:
                 except OSError:
                     continue
 
+                file_map = {}
                 for factor_name in factor_names:
                     # 尝试不同的因子文件命名格式
                     factor_file = None
@@ -2148,18 +2187,21 @@ class DataInterface:
                         logger.debug(f"Factor file not found for {factor_name} in {stock_path}")
                         continue
 
-                    jobs.append((code, factor_name, factor_file))
+                    file_map[factor_name] = factor_file
 
-        # 并发读（executor.map 保序，拼表顺序与原来的三层 for 完全一致）
-        if jobs:
+                if file_map:
+                    code_jobs.append((code, stock_path, file_map))
+
+        # 并发读（executor.map 保序，拼表顺序与原来的「年 -> 代码」一致）
+        if code_jobs:
             if io_threads > 1:
                 with ThreadPoolExecutor(max_workers=io_threads) as ex:
-                    for df in ex.map(_read_one, jobs):
+                    for df in ex.map(_read_code_block, code_jobs):
                         if df is not None:
                             all_factor_data.append(df)
             else:
-                for job in jobs:
-                    df = _read_one(job)
+                for job in code_jobs:
+                    df = _read_code_block(job)
                     if df is not None:
                         all_factor_data.append(df)
 
