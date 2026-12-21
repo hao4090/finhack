@@ -2090,6 +2090,8 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
       <div class="flex items-center gap-2 mb-2">
         <i data-lucide="cloud-download" style="width:15px;height:15px;color:#2563eb"></i>
         <h3 class="font-semibold">数据采集（tushare collector）</h3>
+        <span v-if="collectorLive.running" class="pill pill-warn !text-[10px]" :title="'采集器进程 pid: '+(collectorLive.pids||[]).join(', ')">运行中 · pid {{(collectorLive.pids||[]).join(', ')}}</span>
+        <span v-else-if="collectorLive.log_file" class="pill pill-info !text-[10px]" :title="'最近日志：'+collectorLive.log_file">未运行 · 日志 {{collectorLive.log_file}}</span>
         <span class="text-xs text-muted ml-auto">增量采集行情/财务 · 子进程运行，日志见底部抽屉</span>
       </div>
       <div class="flex flex-wrap items-end gap-2">
@@ -2100,6 +2102,7 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
         <button class="btn btn-primary !py-1.5 !px-3 text-xs" @click="runCollectorAction('run')" :disabled="task?.status==='running'"><i data-lucide="play" style="width:12px;height:12px"></i> 增量采集</button>
         <button class="btn btn-ghost !py-1.5 !px-3 text-xs" @click="runCollectorAction('fix')" :disabled="task?.status==='running'"><i data-lucide="wrench" style="width:12px;height:12px"></i> 修复缺失</button>
         <button class="btn btn-ghost !py-1.5 !px-3 text-xs !text-rose-600" @click="confirm('确定停止采集？进行中的子进程将被中断，已采数据保留')&&runCollectorAction('stop')" title="停止正在运行的采集子进程"><i data-lucide="square" style="width:12px;height:12px"></i> 停止</button>
+        <button class="btn btn-ghost !py-1.5 !px-3 text-xs" @click="openCollectorLiveLog()" :disabled="!collectorLive.log_file" title="看采集器日志尾部（命令行独立启动的采集器也在这里）"><i data-lucide="scroll-text" style="width:12px;height:12px"></i> 实时日志</button>
       </div>
     </div>
     <div class="card p-4">
@@ -4307,6 +4310,39 @@ async function hubRestoreVer(ts){
 
 // ===== 数据运维（collector / kline cache） =====
 const ops=reactive({colStart:'',colEnd:'',colAuto:false,kcMarket:'',kcFreq:'',kcYear:'',kcForce:false});
+// 【2026-12-21】采集器实时状态 + 日志尾巴。
+// 抽屉只喂「驾驶舱自己发起的 task」的 stdout，命令行独立起的采集器在抽屉里是空的，
+// 看不到它在跑、也看不到日志。这里轮询 /api/collector/live，无论采集器是谁起的都能看。
+const collectorLive=ref({running:false,pids:[],lines:[],log_file:null,size:0});
+let _colLiveTimer=null;
+function feedCollectorLive(r){
+  collectorLive.value=r||{running:false,pids:[],lines:[],log_file:null,size:0};
+  if(!r||!r.log_file)return;
+  // 采集器在跑 → 建条目（feedLog 首次建条目会置顶并展开抽屉），日志每 3 秒刷新一次；
+  // 没在跑 → 只更新已有条目（保留最后一段日志可看），不凭空弹抽屉。
+  if(r.running||logPanel.tasks['collector-live']){
+    feedLog('collector-live','采集器（实时日志）',{status:r.running?'running':'done',log:r.lines||[]});
+  }
+}
+function stopCollectorLivePoll(){if(_colLiveTimer){clearInterval(_colLiveTimer);_colLiveTimer=null;}}
+function pollCollectorLive(){
+  api('collector/live').then(r=>{if(r&&!r.error)feedCollectorLive(r);}).catch(()=>{});
+}
+function startCollectorLivePoll(){
+  stopCollectorLivePoll();
+  pollCollectorLive();
+  _colLiveTimer=setInterval(pollCollectorLive,3000);
+}
+function openCollectorLiveLog(){
+  pollCollectorLive();
+  if(collectorLive.value.log_file){
+    feedLog('collector-live','采集器（实时日志）',{status:collectorLive.value.running?'running':'done',log:collectorLive.value.lines||[]});
+    logPanel.active='collector-live';
+    if(logPanel.autoExpand)logPanel.open=true;
+  }else{
+    toast('没找到采集日志文件（data/logs/collector_*_run.log）','warning');
+  }
+}
 // ===== 数据供应（P1）：/api/data_sources 按源看状态；与 finhack-dc/arrival_check.py 同期望表 =====
 const supply=ref(null),supplyLoading=ref(false);
 async function loadSupply(){
@@ -4345,8 +4381,17 @@ async function runCollectorAction(action){
     if(ops.colAuto)body.auto=true;
   }
   const r=await api('run/collector',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
+  if(!r.task_id){
+    // 【2026-12-21】已有采集器在跑（409）：别只报错，直接接到它的实时日志上
+    if(r.running_pids&&r.running_pids.length){
+      startCollectorLivePoll();openCollectorLiveLog();
+      toast('已有采集器在运行（pid '+r.running_pids.join(', ')+'），已把它的实时日志接到下方抽屉','warning');
+      return;
+    }
+    toast('启动失败: '+(r.error||''),'error');return;
+  }
   task.value={status:'pending',kind:action};
+  startCollectorLivePoll();
   pollTask(r.task_id,()=>{loadCheck();loadDataDetail();},({run:'数据采集',fix:'数据修复',stop:'停止采集',count:'数据统计'})[action]||action);
 }
 async function runKlineCache(){
@@ -4419,6 +4464,7 @@ window.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
 onMounted(()=>{loadAll();loadStrategies();loadVendors();mdl.show=false;ver.show=false;ev.show=false;cmp.show=false;
   api('trainer/options').then(r=>{if(r&&!r.error)trOptions.value=r;}).catch(()=>{});
   loadDailyStatus();loadMonitor();loadProfiles();
+  startCollectorLivePoll();   // 【2026-12-21】采集器可能在驾驶舱之外启动，进来就要能看到它在跑 + 日志
   _applyHashParams(_initRaw);  // A5：刷新/分享直达 #cron?task=x
   // P1：首页健康卡（Airflow Home 式：调度器/最近任务状态直达，非统计墙）
   api('sched/health').then(h=>{if(h&&!h.error)ovHealth.value=h;}).catch(()=>{});
@@ -4458,6 +4504,7 @@ return{menu,nav,navGroups,markets,coverage,analysis,models,backtests,mining,stra
   chkFreq,matrixRows,
   schedTasks,schedH,schedDlg,schedLogName,schedLogText,schedLogDownload,ovMaxLag,rollWindows,schedF,schedLoad,schedEdit,schedSave,schedRun,schedToggle,schedDel,schedLog,schedCronSync,SCHED_TPL,schedApplyTpl,schedCloneTask,schedFocus,goCronTask,cronPreview,
   supply,supplyLoading,loadSupply,supplyScope,fmtSession,supplyLast,supplyStatus,supplyPill,supplyStatusTip,
+  collectorLive,feedCollectorLive,pollCollectorLive,startCollectorLivePoll,stopCollectorLivePoll,openCollectorLiveLog,
   ind,indFnFilter,indFnFiltered,loadIndicators,toggleList,openIndicatorModule,saveIndicatorFile,createIndicatorModule,computeIndicators,analyzeIndicatorFactor,
   vnd,vnd_chart,CAP_DESC,VERDICT_PILL,vendorOpts,vendorEnvOf,loadVendors,loadVendorResults,loadCompares,loadVendorPage,showVendorResult,showCompare,runCompareNative,
   pp,ppFilter,ppFiltered,pp_chart,loadPaper,showPaperRun,loadPaperTable,runPaperRecon,ppRec,loadPaperRecons,showPaperReconTs,openReconFile,delPaperRun,PAPER_COL_MAP,copyPaperTableCsv,copyTradesCsv,openNativeCompare,vndCmpFiltered,delVendorResult,btPageFiltered,

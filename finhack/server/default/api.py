@@ -3739,6 +3739,64 @@ def run_collector():
     return jsonify({'task_id': task_id})
 
 
+def _tail_lines(path, n=400):
+    """读文件末尾 n 行。从文件尾往前按块读，不把整个日志读进内存
+    （collector_tushare_run.log 一天就能到百 MB 级）。"""
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size == 0:
+                return []
+            block = 8192
+            pos = size
+            buf = b''
+            while pos > 0 and buf.count(b'\n') <= n:
+                step = min(block, pos)
+                pos -= step
+                fh.seek(pos)
+                buf = fh.read(step) + buf
+            parts = buf.split(b'\n')
+            if pos > 0:
+                parts = parts[1:]        # 第一个块起点不是行首，丢掉残行
+            return [p.decode('utf-8', 'replace') for p in parts][-n:]
+    except OSError:
+        return []
+
+
+@api_bp.route('/collector/live')
+def collector_live():
+    """正在跑的采集器：pid + 日志尾部。
+
+    【2026-12-21】驾驶舱底部的日志抽屉只喂「驾驶舱自己发起的 task」的 stdout，
+    命令行独立启动的采集器在抽屉里永远是空的（用户反馈：采集器运行 logs
+    在驾驶舱看不到）。这里不关心采集器是谁起的，直接读项目日志目录里最新的
+    collector_*_run.log 末尾若干行，配合 _collector_pids_for 判断是否在跑。
+    """
+    from runtime.constant import BASE_DIR, LOGS_DIR
+    pids = _collector_pids_for(BASE_DIR)
+    log_path = None
+    try:
+        cands = [os.path.join(LOGS_DIR, f) for f in os.listdir(LOGS_DIR)
+                 if f.startswith('collector_') and f.endswith('_run.log')]
+        cands = [p for p in cands if os.path.isfile(p)]
+        if cands:
+            log_path = max(cands, key=lambda p: os.path.getmtime(p))
+    except OSError:
+        log_path = None
+    lines, size, mtime = [], 0, None
+    if log_path:
+        try:
+            st = os.stat(log_path)
+            size, mtime = st.st_size, st.st_mtime
+            lines = _tail_lines(log_path, 400)
+        except OSError:
+            pass
+    return jsonify({'running': bool(pids), 'pids': pids,
+                    'log_file': os.path.basename(log_path) if log_path else None,
+                    'size': size, 'mtime': mtime, 'lines': lines})
+
+
 @api_bp.route('/run/kline_cache', methods=['POST'])
 def run_kline_cache():
     """K线缓存重建。body: {market?, freq?, year?, force?}（缺省=全市场全频率）。"""
