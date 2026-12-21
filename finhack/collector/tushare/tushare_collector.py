@@ -194,22 +194,41 @@ class TushareCollector:
                     return False
                 
                 # 尝试连接数据库进行验证
-                try:
-                    conn = sqlite3.connect(db_path, timeout=10)
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT 1")
-                    conn.close()
-                    Log.logger.info(f"数据库文件可正常访问: {db_path}")
-                except Exception as e:
-                    Log.logger.error(f"数据库文件可能已损坏: {str(e)}")
-                    # 重命名损坏的数据库文件
-                    backup_path = f"{db_path}.bak.{int(time.time())}"
+                # 【2026-12-21】"database is locked/busy" 是「有人正在用这个库」，不是「文件坏了」。
+                # 原来一律按损坏处理 → 试图把库改名（这里是几十 GB 的采集库），在「采集 + 驾驶舱体检
+                # 并发」时会被误判成损坏；改名还会因为文件正被占用而失败，采集直接起不来。
+                # 现在：锁冲突改成等待重试且绝不碰库文件；只有真正的损坏错误才走改名。
+                deadline = time.time() + 120
+                while True:
                     try:
-                        os.rename(db_path, backup_path)
-                        Log.logger.warning(f"已将可能损坏的数据库文件重命名为: {backup_path}")
-                    except Exception as rename_error:
-                        Log.logger.error(f"无法重命名损坏的数据库文件: {str(rename_error)}")
-                        return False
+                        conn = sqlite3.connect(db_path, timeout=10)
+                        try:
+                            cursor = conn.cursor()
+                            cursor.execute("SELECT 1")
+                        finally:
+                            conn.close()
+                        Log.logger.info(f"数据库文件可正常访问: {db_path}")
+                        break
+                    except Exception as e:
+                        msg = str(e)
+                        if 'locked' in msg or 'busy' in msg:
+                            if time.time() < deadline:
+                                Log.logger.warning(
+                                    f"数据库被占用（{msg}），10 秒后重试（不会改动数据库文件）: {db_path}")
+                                time.sleep(10)
+                                continue
+                            Log.logger.error(
+                                f"等待 2 分钟后数据库仍被占用，终止数据采集（未改动数据库文件）: {db_path}")
+                            return False
+                        Log.logger.error(f"数据库文件可能已损坏: {msg}")
+                        backup_path = f"{db_path}.bak.{int(time.time())}"
+                        try:
+                            os.rename(db_path, backup_path)
+                            Log.logger.warning(f"已将可能损坏的数据库文件重命名为: {backup_path}")
+                        except Exception as rename_error:
+                            Log.logger.error(f"无法重命名损坏的数据库文件: {str(rename_error)}")
+                            return False
+                        break
             
             return True
         except Exception as e:
