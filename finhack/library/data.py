@@ -2079,7 +2079,42 @@ class DataInterface:
                 logger.warning(f"无法获取市场 {market} 的股票列表，因子加载受限")
                 return pd.DataFrame()
 
-        # 按年份和股票代码加载数据
+        # 【2026-12-21 性能修复】原来是「年 × 代码 × 因子」三层 for 串行开 pkl：
+        # 单线程逐个小文件往返磁盘，实测只有 40~200 files/s，训练一次要拉 30 万个 pkl
+        # （半小时起步），本机 4 核内存也拖不起。改成先把文件清单列出来，再用线程池并发读
+        # （读文件时 GIL 会释放），最后按原顺序拼表——数据、顺序、缺失处理全部不变，
+        # 只是把 I/O 并发化。线程数用环境变量 FINHACK_FACTOR_LOAD_THREADS 覆盖（0/1 = 退回串行）。
+        io_threads = int(os.environ.get('FINHACK_FACTOR_LOAD_THREADS', '8') or 1)
+        io_threads = max(1, io_threads)
+
+        def _read_one(job):
+            """读一个因子文件 -> (code, factor_name, DataFrame) 或 None。"""
+            code, factor_name, factor_file = job
+            try:
+                with open(factor_file, 'rb') as f:
+                    factor_series = pickle.load(f)
+                if isinstance(factor_series, pd.Series) and not factor_series.empty:
+                    # 处理时区信息 - 保持本地时间不变，只移除时区信息
+                    if hasattr(factor_series.index, 'tz') and factor_series.index.tz is not None:
+                        # 直接移除时区信息，保持本地时间不变
+                        factor_series.index = factor_series.index.tz_localize(None)
+                    else:
+                        factor_series.index = pd.to_datetime(factor_series.index)
+
+                    # 按日期过滤
+                    filtered_series = factor_series[(factor_series.index >= start_dt) & (factor_series.index <= end_dt)]
+
+                    if not filtered_series.empty:
+                        df = filtered_series.to_frame(name=factor_name)
+                        df['code'] = code
+                        df = df.reset_index().set_index(['time', 'code'])
+                        return df
+            except Exception as e:
+                logger.warning(f"读取或处理因子文件失败 {factor_file}: {e}")
+            return None
+
+        jobs = []
+        # 按年份和股票代码收集要读的文件
         for year in range(start_year, end_year + 1):
             factor_base_path = os.path.join(self.factors_data_dir, 'matrix', market, freq, str(year))
             if not os.path.exists(factor_base_path):
@@ -2089,52 +2124,44 @@ class DataInterface:
                 stock_path = os.path.join(factor_base_path, code)
                 if not os.path.exists(stock_path):
                     continue
-                
+
+                # 一次 listdir 代替「每个因子两次 os.path.exists」：目录里有上百个文件时，
+                # stat 调用是纯开销（实测加载 30 万个 pkl 时占了大头）。
+                try:
+                    present = set(os.listdir(stock_path))
+                except OSError:
+                    continue
+
                 for factor_name in factor_names:
                     # 尝试不同的因子文件命名格式
-                    factor_files = [
-                        os.path.join(stock_path, f"{factor_name}.pkl"),
-                        os.path.join(stock_path, f"{factor_name}_0.pkl")
-                    ]
-                    
                     factor_file = None
-                    for potential_file in factor_files:
-                        if os.path.exists(potential_file):
-                            factor_file = potential_file
-                            break
+                    for potential_file in (f"{factor_name}.pkl", f"{factor_name}_0.pkl"):
+                        if potential_file in present:
+                            full = os.path.join(stock_path, potential_file)
+                            if os.path.exists(full):
+                                factor_file = full
+                                break
                     if factor_file is not None and factor_file.endswith('_0.pkl'):
                         fallback_names.add(factor_name)
-                    
+
                     if factor_file is None:
                         logger.debug(f"Factor file not found for {factor_name} in {stock_path}")
                         continue
 
-                    try:
-                        with open(factor_file, 'rb') as f:
-                            factor_series = pickle.load(f)
-                        
-                        if isinstance(factor_series, pd.Series) and not factor_series.empty:
-                            logger.debug(f"Loaded factor {factor_name} for {code} in {year}, size: {len(factor_series)}")
-                            
-                            # 处理时区信息 - 保持本地时间不变，只移除时区信息
-                            if hasattr(factor_series.index, 'tz') and factor_series.index.tz is not None:
-                                # 直接移除时区信息，保持本地时间不变
-                                factor_series.index = factor_series.index.tz_localize(None)
-                            else:
-                                factor_series.index = pd.to_datetime(factor_series.index)
-                            
-                            # 按日期过滤
-                            filtered_series = factor_series[(factor_series.index >= start_dt) & (factor_series.index <= end_dt)]
-                            
-                            if not filtered_series.empty:
-                                logger.debug(f"Filtered series for {factor_name} has {len(filtered_series)} records.")
-                                df = filtered_series.to_frame(name=factor_name)
-                                df['code'] = code
-                                df = df.reset_index().set_index(['time', 'code'])
-                                all_factor_data.append(df)
+                    jobs.append((code, factor_name, factor_file))
 
-                    except Exception as e:
-                        logger.warning(f"读取或处理因子文件失败 {factor_file}: {e}")
+        # 并发读（executor.map 保序，拼表顺序与原来的三层 for 完全一致）
+        if jobs:
+            if io_threads > 1:
+                with ThreadPoolExecutor(max_workers=io_threads) as ex:
+                    for df in ex.map(_read_one, jobs):
+                        if df is not None:
+                            all_factor_data.append(df)
+            else:
+                for job in jobs:
+                    df = _read_one(job)
+                    if df is not None:
+                        all_factor_data.append(df)
 
         if not all_factor_data:
             logger.debug("No factor data loaded.")
