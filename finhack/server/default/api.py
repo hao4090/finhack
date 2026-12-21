@@ -3647,6 +3647,41 @@ def _cli_task(argv, cwd, label):
     return create_task(_run)
 
 
+def _collector_pids_for(base_dir):
+    """列出正在为 base_dir 跑的采集器 pid（collector run / collector fix）。
+
+    【2026-12-21】今天排查出写锁超时的根因：同一个项目上同时跑着两个采集器实例
+    （一个命令行独立启动的，一个驾驶舱「启动采集」起的），2 × 20 = 40 个写线程
+    抢同一个 SQLite 文件，表现为「获取数据库写入锁超时(5分钟)」，
+    而两个采集器自己都不报错退出。启动前先查一遍，别让第二个跑起来。
+    """
+    target = os.path.normcase(os.path.normpath(base_dir))
+    pids = []
+    for pid, cmd in _iter_cmdlines():
+        if not cmd:
+            continue
+        joined = ' '.join(cmd)
+        if 'finhack.core.command.finhack' not in joined:
+            continue
+        if 'collector' not in cmd:
+            continue
+        if not (('run' in cmd) or ('fix' in cmd)):
+            continue
+        proj = ''
+        for a in cmd:
+            if a.startswith('--project_path='):
+                proj = a.split('=', 1)[1]
+        if not proj:
+            continue
+        try:
+            if os.path.normcase(os.path.normpath(proj)) != target:
+                continue
+        except Exception:
+            continue
+        pids.append(int(pid))
+    return pids
+
+
 @api_bp.route('/run/collector', methods=['POST'])
 def run_collector():
     """tushare 数据采集/修复。body: {action:'run'|'fix', start_date?, end_date?, auto?}"""
@@ -3657,6 +3692,17 @@ def run_collector():
         return jsonify({'error': '缺少必填参数: action（run/fix/stop/count）'}), 400
     if action not in ('run', 'fix', 'stop', 'count'):
         return jsonify({'error': 'action 仅支持 run/fix/stop/count'}), 400
+    if action in ('run', 'fix'):
+        # 【2026-12-21】同一项目已有采集器在跑就不要再起一个（见 _collector_pids_for）。
+        running = _collector_pids_for(BASE_DIR)
+        if running:
+            return jsonify({
+                'error': '已有采集器在运行（pid %s）。同一项目不能同时跑多个采集器：'
+                         '它们会抢同一个 SQLite 写锁，表现成「获取数据库写入锁超时」，'
+                         '而两边都不报错。要停止它请用 action=stop。'
+                         % ', '.join(str(p) for p in running),
+                'running_pids': running,
+            }), 409
     if action == 'stop':
         # core CLI 未分发 stop 且项目级 stub loader 崩（finhack.library.class_loader
         # 已不存在），改进程内实现：按 /proc cmdline 匹配本项目的采集子进程发 SIGTERM。

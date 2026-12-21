@@ -13,6 +13,81 @@ _LOCK = threading.Lock()
 _TTL = 300  # 5 分钟缓存
 
 
+def _has_gnu_tools():
+    """GNU du/find 是否可用。
+
+    【2026-12-21】Windows 上根本没有 du；而且 C:\\Windows\\System32\\find.exe 是
+    「文本搜索」工具，不是 GNU find。直接 subprocess 调 find 会打印
+    「找不到文件 - -TYPE / -PRINTF」并静默返回空 → 面板所有统计变成 0，
+    看起来像数据没了，其实是命令不存在。Windows 走纯 Python 扫描。
+    """
+    if os.name == 'nt':
+        return False
+    return bool(shutil.which('du')) and bool(shutil.which('find'))
+
+
+_HAS_GNU = _has_gnu_tools()
+
+
+def _scan_tree(root):
+    """单次遍历 root，拿到所有统计需要的量（Windows 路径）。
+
+    返回 (dir_sizes, dir_max_mtime, ext_agg)：
+    - dir_sizes: {目录路径: 子树内所有文件的字节数}
+    - dir_max_mtime: {目录路径: 子树内最新文件的 mtime}
+    - ext_agg: {扩展名: [文件数, 字节数]}
+
+    只走一次树：遍历时每个文件只记到「直接父目录」上，事后按深度从深到浅
+    把子目录的合计累加进父目录（目录数是万级，比「每文件向上累加」省一个数量级）。
+    不跟随 junction/reparse point（is_dir(follow_symlinks=False) 对它们返回 False），
+    避免统计时绕进别处的盘。
+    """
+    dir_sizes = {}
+    dir_max = {}
+    ext_agg = {}
+    root_key = os.path.normcase(os.path.normpath(root))
+    stack = [root_key]
+    while stack:
+        d = stack.pop()
+        if d in dir_sizes:
+            continue
+        dir_sizes[d] = 0
+        dir_max[d] = 0.0
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(os.path.normcase(os.path.normpath(e.path)))
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    sz = st.st_size
+                    mt = st.st_mtime
+                    dir_sizes[d] = dir_sizes.get(d, 0) + sz
+                    if mt > dir_max.get(d, 0.0):
+                        dir_max[d] = mt
+                    name = e.name
+                    dot = name.rfind('.')
+                    ext = name[dot + 1:].lower() if dot > 0 else '(无扩展名)'
+                    a = ext_agg.setdefault(ext, [0, 0])
+                    a[0] += 1
+                    a[1] += sz
+            except OSError:
+                continue
+    # 从深到浅把子目录合计与最新 mtime 并进父目录
+    dirs = sorted(dir_sizes.keys(), key=lambda p: p.count(os.sep), reverse=True)
+    for d in dirs:
+        parent = os.path.dirname(d)
+        if not parent or parent == d or parent not in dir_sizes:
+            continue
+        dir_sizes[parent] += dir_sizes[d]
+        if dir_max.get(d, 0.0) > dir_max.get(parent, 0.0):
+            dir_max[parent] = dir_max[d]
+    return dir_sizes, dir_max, ext_agg
+
+
 def _du_bytes(path):
     """du -sb（apparent bytes）。不存在返回 0。"""
     if not path or not os.path.exists(path):
@@ -42,6 +117,45 @@ def _du_depth1(path):
         return res
     except Exception:
         return {}
+
+
+def _depth1_from_scan(root, dir_sizes):
+    """_du_depth1 的纯 Python 版：{一级子目录名: 子树字节数} + 根自身键 = 总量。"""
+    res = {}
+    root_key = os.path.normcase(os.path.normpath(root))
+    try:
+        names = os.listdir(root_key)
+    except OSError:
+        names = []
+    for name in names:
+        p = os.path.normcase(os.path.normpath(os.path.join(root_key, name)))
+        res[name] = dir_sizes.get(p, 0)
+    res[os.path.basename(root_key)] = dir_sizes.get(root_key, 0)
+    return res
+
+
+def _freq_sizes_from_scan(root, dir_sizes):
+    """_du_freq_sizes 的纯 Python 版：{(market, freq): bytes}。"""
+    res = {}
+    root_key = os.path.normcase(os.path.normpath(root))
+    try:
+        markets = os.listdir(root_key)
+    except OSError:
+        return res
+    for mk in markets:
+        mp = os.path.normcase(os.path.normpath(os.path.join(root_key, mk)))
+        if not os.path.isdir(mp):
+            continue
+        try:
+            freqs = os.listdir(mp)
+        except OSError:
+            continue
+        for frq in freqs:
+            fp = os.path.normcase(os.path.normpath(os.path.join(mp, frq)))
+            if not os.path.isdir(fp):
+                continue
+            res[(mk, frq)] = dir_sizes.get(fp, 0)
+    return res
 
 
 def _newest_market(root):
@@ -124,17 +238,18 @@ def _du_freq_sizes(root):
         return {}
 
 
-def _freq_info(fdir, size):
+def _freq_info(fdir, size, newest_dir=None):
     """某 market/freq 目录的细项：{size, year_range, latest_sync, codes}。
     codes = 最新 year 目录下的条目数（codebased=代码csv数；factors=代码目录数；timebased=月数）。"""
     info = {'size': size, 'year_range': None, 'latest_sync': None, 'codes': 0}
     if not fdir or not os.path.isdir(fdir) or size == 0:
         return info
+    newest_dir = newest_dir or _newest_dir
     years = sorted(int(y) for y in os.listdir(fdir) if y.isdigit() and os.path.isdir(os.path.join(fdir, y)))
     if years:
         info['year_range'] = [years[0], years[-1]]
         lyd = os.path.join(fdir, str(years[-1]))
-        info['latest_sync'] = _newest_dir(lyd)
+        info['latest_sync'] = newest_dir(lyd)
         try:
             info['codes'] = len([d for d in os.listdir(lyd)])
         except Exception:
@@ -185,17 +300,35 @@ def compute_data_stats():
     fac_markets = [d for d in os.listdir(fac_root)] if os.path.isdir(fac_root) else []
     all_markets = sorted(set(cb_markets + fac_markets + ctx_markets))
 
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        f_data = ex.submit(_du_depth1, DATA_DIR)
-        f_cb = ex.submit(_du_freq_sizes, cb_root)
-        f_tb = ex.submit(_du_freq_sizes, tb_root)
-        f_fac = ex.submit(_du_freq_sizes, fac_root)
-        f_ftype = ex.submit(_file_type_stats, DATA_DIR)
-        data_depth = f_data.result()
-        cb_freq = f_cb.result()       # {(market,freq): size}
-        tb_freq = f_tb.result()
-        fac_freq = f_fac.result()
-        file_types = f_ftype.result()
+    if _HAS_GNU:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            f_data = ex.submit(_du_depth1, DATA_DIR)
+            f_cb = ex.submit(_du_freq_sizes, cb_root)
+            f_tb = ex.submit(_du_freq_sizes, tb_root)
+            f_fac = ex.submit(_du_freq_sizes, fac_root)
+            f_ftype = ex.submit(_file_type_stats, DATA_DIR)
+            data_depth = f_data.result()
+            cb_freq = f_cb.result()       # {(market,freq): size}
+            tb_freq = f_tb.result()
+            fac_freq = f_fac.result()
+            file_types = f_ftype.result()
+        newest_dir_fn = _newest_dir
+    else:
+        # 【2026-12-21】Windows：du/find 不存在，走单次纯 Python 扫描。
+        # 一次遍历出全部量，避免 5 遍各扫一遍百万文件。
+        dir_sizes, dir_max, ext_agg = _scan_tree(DATA_DIR)
+        data_depth = _depth1_from_scan(DATA_DIR, dir_sizes)
+        cb_freq = _freq_sizes_from_scan(cb_root, dir_sizes)
+        tb_freq = _freq_sizes_from_scan(tb_root, dir_sizes)
+        fac_freq = _freq_sizes_from_scan(fac_root, dir_sizes)
+        file_types = [{'ext': e, 'count': c, 'size': s} for e, (c, s) in ext_agg.items()]
+        file_types.sort(key=lambda x: -x['size'])
+
+        def newest_dir_fn(p):
+            if not p:
+                return None
+            v = dir_max.get(os.path.normcase(os.path.normpath(p)), 0.0)
+            return v or None
 
     disk = shutil.disk_usage(DATA_DIR)
     data_self_key = os.path.basename(DATA_DIR.rstrip('/'))
@@ -221,7 +354,7 @@ def compute_data_stats():
             for typ, fmap, root in [('kline_cb', cb_freq, cb_root), ('kline_tb', tb_freq, tb_root), ('factors', fac_freq, fac_root)]:
                 sz = fmap.get((mk, frq), 0)
                 fdir = os.path.join(root, mk, frq)
-                fut_map[(mk, frq, typ)] = (ex.submit(_freq_info, fdir, sz), sz, typ)
+                fut_map[(mk, frq, typ)] = (ex.submit(_freq_info, fdir, sz, newest_dir_fn), sz, typ)
         for (mk, frq, typ), (fut, sz, typ2) in fut_map.items():
             info = fut.result()
             row = {'market': mk, 'freq': frq, 'type': typ, **info}

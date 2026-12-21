@@ -51,7 +51,11 @@ class TushareCollector:
         self.abort_reason = ''              # 【v19 N1】fix / run 因鉴权、额度中止时的原因（给加载器打印）
         self.aborted = False                # 【v19 N1】token 为空 / 无效时采集没有开始 → 加载器据此给退出码 3
         self.max_thread_runtime = 12 * 60 * 60  # 12小时，单位为秒
-        self.max_concurrent_threads = 20    # 【v19 S1】同时在跑的采集线程上限（mTread 与 run 共用）
+        # 【v19 S1】同时在跑的采集线程上限（mTread 与 run 共用）
+        # 【2026-12-21】改成可用环境变量 FINHACK_COLLECTOR_THREADS 覆盖。默认值仍然是 20，
+        # 不传环境变量时行为完全不变；SQLite 单文件写入是串行瓶颈，线程太多只是让写锁
+        # 超时变多，并不会变快（本机实测 20 线程 x 2 个采集器实例 = 写锁超时）。
+        self.max_concurrent_threads = int(os.environ.get('FINHACK_COLLECTOR_THREADS') or 20)
         self._join_grace = 300              # 【v19 S2】过了最大运行时间后再等这么多秒（单测可调小）
         # 用于跟踪各个数据表的获取状态
         self.dependency_status = {
