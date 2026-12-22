@@ -3814,26 +3814,60 @@ def _tail_lines(path, n=400):
         return []
 
 
+def _collector_log_path(pids, logs_dir):
+    """正在跑的采集器自己的日志文件。
+
+    【2026-12-22】原来取「日志目录里最新的 collector_*_run.log」：可现在跑的是
+    `collector fix`，它的输出在 collector_tushare_fix.log，而 *_run.log 是上一次
+    `collector run` 的尾巴（本机那个文件 160MB、17:48 就不写了）——抽屉里显示的根本
+    不是当前这个采集器的输出（实测：fix 正在跑质量检查，抽屉停在 9 小时前那句
+    「所有数据采集线程已完成」）。改成按运行中进程的命令行定出
+    collector_{vendor}_{action}.log；定不出来才退回「最新的 *_run.log」。
+    """
+    from finhack.core.loader.stop_helper import parse_task
+    want = []
+    pidset = set(int(p) for p in (pids or []))
+    for pid, cmd in _iter_cmdlines():
+        if not cmd or int(pid) not in pidset:
+            continue
+        try:
+            task = parse_task(cmd)
+        except Exception:
+            task = None
+        if task and task.get('module') == 'collector':
+            want.append('collector_%s_%s.log' % (task.get('vendor') or 'default',
+                                                 task.get('action') or 'run'))
+    try:
+        cands = [os.path.join(logs_dir, n) for n in dict.fromkeys(want)
+                 if os.path.isfile(os.path.join(logs_dir, n))
+                 and os.path.getsize(os.path.join(logs_dir, n)) > 0]
+        if cands:
+            return max(cands, key=lambda p: os.path.getmtime(p))
+    except OSError:
+        pass
+    try:
+        cands = [os.path.join(logs_dir, f) for f in os.listdir(logs_dir)
+                 if f.startswith('collector_') and f.endswith('_run.log')]
+        cands = [p for p in cands if os.path.isfile(p)]
+        if cands:
+            return max(cands, key=lambda p: os.path.getmtime(p))
+    except OSError:
+        pass
+    return None
+
+
 @api_bp.route('/collector/live')
 def collector_live():
     """正在跑的采集器：pid + 日志尾部。
 
     【2026-12-21】驾驶舱底部的日志抽屉只喂「驾驶舱自己发起的 task」的 stdout，
     命令行独立启动的采集器在抽屉里永远是空的（用户反馈：采集器运行 logs
-    在驾驶舱看不到）。这里不关心采集器是谁起的，直接读项目日志目录里最新的
-    collector_*_run.log 末尾若干行，配合 _collector_pids_for 判断是否在跑。
+    在驾驶舱看不到）。这里不关心采集器是谁起的，直接读项目日志目录里
+    「这个采集器自己的」日志末尾若干行，配合 _collector_pids_for 判断是否在跑。
     """
     from runtime.constant import BASE_DIR, LOGS_DIR
     pids = _collector_pids_for(BASE_DIR)
-    log_path = None
-    try:
-        cands = [os.path.join(LOGS_DIR, f) for f in os.listdir(LOGS_DIR)
-                 if f.startswith('collector_') and f.endswith('_run.log')]
-        cands = [p for p in cands if os.path.isfile(p)]
-        if cands:
-            log_path = max(cands, key=lambda p: os.path.getmtime(p))
-    except OSError:
-        log_path = None
+    log_path = _collector_log_path(pids, LOGS_DIR)
     lines, size, mtime = [], 0, None
     if log_path:
         try:

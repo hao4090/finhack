@@ -63,3 +63,34 @@ class CollectorLoader(BaseLoader):
             collector.count()
         else:
             print("该collector不支持count功能")
+
+    def watch(self):
+        """采集器守护：采集器进程不在了就把它拉起来。
+
+        【2026-12-22】框架给采集线程设了 12 小时运行上限（tushare_collector.max_thread_runtime），
+        到点仍在跑的线程被放弃、本次采集按失败退出——2026-12-21 夜里 01:13 实测断过一次，
+        之后没有任何东西把它重新拉起来，采集停了一整天，数据缺口一直留着。
+
+        守护本身不碰采集库，只是「看有没有采集器在跑，没有就起一个」。判定用的是
+        stop_helper 的同一套归属规则（和 `finhack collector stop` 看到的是同一批进程），
+        保证不会出现「以为没在跑、其实在跑」而起了第二个采集器——同项目两个采集器
+        2×20 个写线程抢同一个 SQLite，就是「获取数据库写入锁超时」的根因。
+        """
+        from finhack.collector.watchdog import CollectorWatchdog, _as_bool, _as_int
+        from runtime.constant import BASE_DIR
+        args = self.args
+        project_path = getattr(args, 'project_path', None) or BASE_DIR
+        vendor = getattr(args, 'vendor', None) or 'tushare'
+        action = getattr(args, 'watch_action', None) or 'fix'
+        extra = []
+        if action == 'fix' and _as_bool(getattr(args, 'auto', None), True):
+            extra.append('auto=true')
+        w = CollectorWatchdog(
+            project_path=project_path,
+            vendor=vendor,
+            action=action,
+            interval=_as_int(getattr(args, 'interval', None), 60),
+            restart_delay=_as_int(getattr(args, 'restart_delay', None), 1800),
+            extra_args=extra,
+        )
+        w.run(once=_as_bool(getattr(args, 'once', None), False))
