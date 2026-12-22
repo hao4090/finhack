@@ -24,7 +24,10 @@
      看到的是同一批进程，不会「以为没有其实在跑」。
   2. 不做重启风暴。采集器短时间内连续退出（token 失效、额度用尽、启动即崩）→
      指数退避（backoff_base 起，backoff_cap 封顶）；正常跑完（退出码 0）→ 等 restart_delay 再起。
-  3. 守护自己被关掉不影响正在跑的采集器：采集器用独立进程组 + DETACHED_PROCESS 起。
+  3. 守护自己被关掉不影响正在跑的采集器：采集器用独立进程组 + DETACHED_PROCESS 起，
+     并且**绕开 venv 的 uv 重定向器**、直接用基础解释器（见 child_python 的说明）。
+     少了中间那层重定向器，就没有「重定向器的控制台被销毁 → 采集进程收到
+     CTRL_CLOSE_EVENT → 0xC000013A 静默退出」这条死路。
 """
 import os
 import signal
@@ -137,9 +140,65 @@ class CollectorWatchdog:
 
     # ------------------------------------------------------------------ 拉起
 
+    def child_python(self):
+        """拉起采集器要用哪个解释器。
+
+        【2026-12-22 实测根因】Windows 上 venv 里的 Scripts\\python.exe 不是解释器本身，
+        是 uv 的「重定向器」：它自己没有控制台，会给真正的解释器另开一个。
+        重定向器一旦被终止，那个控制台随之销毁 → 真正干活的采集进程收到
+        CTRL_CLOSE_EVENT，以 0xC000013A(STATUS_CONTROL_C_EXIT) 静默退出。
+        守护拉起的采集器实测两次都是这样死的（跑了 60 秒 / 421 秒后）。
+
+        所以这里绕开重定向器，直接用基础解释器（sys.base_prefix\\python.exe）：
+        它以 DETACHED_PROCESS 起来就没有控制台，也不会有人去销毁那个控制台。
+        附带好处：守护监控的 self._proc 就是真正干活的采集进程（以前盯的是重定向器，
+        它死了采集器可能还活着 → 守护误判「采集器没了」又起一个 → 两个采集器抢
+        同一个 SQLite 写锁，就是「获取数据库写入锁超时」的来源之一）。
+
+        不是 venv（base_prefix == prefix）或者基础解释器不存在时，退回 sys.executable。
+        """
+        base_prefix = getattr(sys, 'base_prefix', '') or ''
+        prefix = getattr(sys, 'prefix', '') or ''
+        if base_prefix and base_prefix != prefix:
+            cand = os.path.join(base_prefix, 'python.exe')
+            if os.path.isfile(cand):
+                return cand
+        return sys.executable
+
+    def child_env(self):
+        """采集器子进程的环境变量。
+
+        基础解释器不认识 venv 的 site-packages，所以要把框架源码根和 venv 的
+        site-packages 放进 PYTHONPATH（框架自己还会用 runtime_paths.ensure_importable()
+        把项目目录和项目 data/cache 补上，runtime 包在那里）。
+        PYTHONUTF8=1 与框架 _ensure_utf8_mode 的「重执行一次」等价：直接进 UTF-8 模式，
+        少一层进程，行为不变。
+        """
+        env = dict(os.environ)
+        env['PYTHONUTF8'] = '1'
+        env['FINHACK_UTF8_REEXEC'] = '1'
+        paths = []
+        try:
+            import finhack
+            pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(finhack.__file__)))
+            if os.path.isdir(pkg_root):
+                paths.append(pkg_root)
+        except Exception:
+            pass
+        site = os.path.join(getattr(sys, 'prefix', '') or '', 'Lib', 'site-packages')
+        if site and os.path.isdir(site):
+            paths.append(site)
+        old = env.get('PYTHONPATH')
+        if old:
+            paths.append(old)
+        if paths:
+            env['PYTHONPATH'] = os.pathsep.join(paths)
+        return env
+
     def start_collector(self):
         self._seq += 1
-        argv = [sys.executable, '-m', CLI_MODULE, 'collector', self.action,
+        python = self.child_python()
+        argv = [python, '-m', CLI_MODULE, 'collector', self.action,
                 '--vendor=%s' % self.vendor, '--project_path=%s' % self.project_path]
         argv += self.extra_args
         os.makedirs(self.stdout_dir, exist_ok=True)
@@ -152,13 +211,15 @@ class CollectorWatchdog:
         fh = open(out_path, 'ab')
         try:
             proc = subprocess.Popen(argv, cwd=self.project_path, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, creationflags=creationflags)
+                                    stdin=subprocess.DEVNULL, creationflags=creationflags,
+                                    env=self.child_env())
         finally:
             fh.close()
         self._proc = proc
         self._proc_started_at = time.time()
         self._prune_stdout_logs()
-        self.log('已拉起采集器 pid=%s action=%s vendor=%s stdout→%s' % (proc.pid, self.action, self.vendor, out_path))
+        self.log('已拉起采集器 pid=%s action=%s vendor=%s python=%s stdout→%s'
+                 % (proc.pid, self.action, self.vendor, python, out_path))
         return proc
 
     def _prune_stdout_logs(self):
