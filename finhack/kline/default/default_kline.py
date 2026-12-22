@@ -205,6 +205,14 @@ class DefaultKline:
         # 确保目标目录存在
         os.makedirs(os.path.dirname(target_file), exist_ok=True)
         
+        # 【2026-12-22】源年目录可能根本不存在（该市场这一年没有任何数据，例如
+        # cn_index 只有 2005 年起的年目录）。原来直接 os.listdir(source_dir) →
+        # FileNotFoundError → 整个 kline cache 子进程退出码 1，驾驶舱抽屉里是一串堆栈，
+        # 前面几个市场明明是好的也白搭。按「该年没有CSV文件」的既有口径跳过。
+        if not os.path.isdir(source_dir):
+            self.logger.warning(f"{market}/{freq} {year} 年的数据目录不存在（{source_dir}），跳过")
+            return False
+        
         # 检查是否有恢复文件
         csv_files_to_process = []
         if os.path.exists(recovery_file) and not self.force:
