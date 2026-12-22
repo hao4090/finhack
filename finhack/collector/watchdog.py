@@ -178,6 +178,17 @@ class CollectorWatchdog:
 
     def _note_exit(self, code, uptime):
         """采集器退出了：按退出码和存活时长决定下次什么时候起。"""
+        if code == 3221225786:
+            # 0xC000013A = STATUS_CONTROL_C_EXIT：被外部控制台事件（Ctrl+C 等）终止，
+            # 不是采集自己失败。本机实测：守护拉起的采集器跑到第 7 分钟被外部终止，
+            # 无堆栈、服务端也没有停止请求。这种要按「重启」处理，不能当成
+            # 「启动即崩」去指数退避——否则退避越滚越长，采集器几乎跑不起来。
+            self._fast_exits = 0
+            delay = self.backoff_base
+            self._next_start_at = time.time() + delay
+            self.log('采集器被外部终止（退出码 %s，跑了 %.0f 秒）→ %.0f 秒后重新拉起'
+                     % (code, uptime, delay))
+            return
         if code == 0:
             self._fast_exits = 0
             delay = self.restart_delay
