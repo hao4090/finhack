@@ -113,3 +113,6 @@ def test_backoff_rules(tmp_path):
 
     w._note_exit(3221225786, 60)            # 0xC000013A 外部终止 → 计数清零，300s 后重拉
     assert w._fast_exits == 0 and 299 < _delay() <= 301
+
+    w._note_exit(3, 1443)                   # 采集器自己中止（token/额度/熔断）→ 不算「崩了」
+    assert w._fast_exits == 0 and 299 < _delay() <= 301

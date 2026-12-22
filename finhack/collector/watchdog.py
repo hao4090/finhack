@@ -254,6 +254,12 @@ class CollectorWatchdog:
             self._fast_exits = 0
             delay = self.restart_delay
             why = '正常退出'
+        elif code == 3:
+            # 框架的「采集器自己中止」码：token 无效 / 额度用尽 / 熔断中止
+            # （连续 N 个日期修复失败）。是采集侧的问题，不是采集器崩了。
+            self._fast_exits = 0
+            delay = self.backoff_base
+            why = '采集器自己中止（退出码 3：token 无效 / 额度用尽 / 连续多日修复失败熔断）'
         elif uptime < self.min_uptime:
             self._fast_exits += 1
             delay = min(self.backoff_cap, self.backoff_base * (2 ** (self._fast_exits - 1)))
