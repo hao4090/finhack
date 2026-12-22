@@ -2939,8 +2939,16 @@ const paginated=(l,p,n)=>l.slice((p-1)*n,p*n);
 const api=(u,o)=>fetch('/api/'+u,o).then(async r=>{const j=await r.json().catch(()=>({error:'响应解析失败'}));
   // 单飞 409：直接拉在跑任务进底部抽屉，用户能看到"是谁在占着"而不是干等
   if(r.status===409&&j&&j.busy&&j.task_id){
-    try{const t=await fetch('/api/task/'+j.task_id).then(x=>x.json());if(t&&t.status)feedLog(j.task_id,'占用中的任务',t);}catch(_){}
-    logPanel.open=true;toast('已有任务在执行，已在日志面板展示（完成后再试）','warning');
+    const mins=j.running_minutes||0;
+    try{const t=await fetch('/api/task/'+j.task_id).then(x=>x.json());
+      if(t&&t.status){
+        // 【2026-12-22】占用任务可能一条日志都没有（check 把 stdout 吞进了 StringIO），
+        // 抽屉一片空白就像没反应 → 补一行说明，让人知道在等什么、等多久。
+        const lg=(t.log&&t.log.length)?t.log:['[任务 '+j.task_id+' 正在运行，已跑 '+mins+' 分钟；该任务暂未输出日志，完成后即可发起新任务]'];
+        feedLog(j.task_id,'占用中的任务',{status:t.status,log:lg});
+      }
+    }catch(_){}
+    logPanel.open=true;toast('已有任务在执行（已跑 '+mins+' 分钟），已在日志面板展示；等它完成后再试','warning');
   }
   return j;}).catch(e=>({error:String(e)}));
 

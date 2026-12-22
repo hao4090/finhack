@@ -41,6 +41,15 @@ api_bp = Blueprint('api', __name__, url_prefix='/api')
 # 已有任务 running 时直接 409，不开第二个并发任务。
 _TASK_POST_EXACT = ('/api/vendor_compare', '/api/check_report/refresh', '/api/paper/reconcile')
 
+# 【2026-12-22】单飞互斥的例外：采集。
+# 互斥的理由是「引擎日志走全局 loguru 广播，并发任务会互串 log/equity」——
+# 那是同进程引擎任务（因子计算/训练/回测）之间的问题。采集跑的是独立子进程
+# （见 _cli_task），不与引擎任务共享进程内状态，串台只会让抽屉里多几行别的任务的输出。
+# 不豁免的实际后果：finhack check 要扫全项目（本项目 180 万个因子文件，实测十几分钟），
+# 它占着锁的时候用户按「增量采集」只会被 409 挡掉，而那个 check 任务的日志还是空的
+# → 按钮按下去像没反应。
+_TASK_POST_EXEMPT = ('/api/run/collector',)
+
 
 # run/* 必填参数表：缺失直接 400，不再起后台任务后在子线程里 TypeError（E2E 修复）
 _RUN_REQUIRED = {
@@ -64,13 +73,20 @@ def _guard_tasks():
     if request.method != 'POST':
         return None
     # ① 单飞互斥：create_task 类端点（/api/run/* + 对账/检查刷新）
-    if p.startswith('/api/run/') or p in _TASK_POST_EXACT:
+    #    采集例外，见 _TASK_POST_EXEMPT 的说明。
+    if ((p.startswith('/api/run/') or p in _TASK_POST_EXACT)
+            and p not in _TASK_POST_EXEMPT):
         from finhack.server.default.tasks import get_running
         r = get_running()
         if r:
             tid, info = r
-            return jsonify({'error': f'任务 {tid} 进行中（{info.get("status")}），请等待完成后再发新任务',
-                            'task_id': tid, 'busy': True}), 409
+            # 【2026-12-22】带上已运行时长：原来是干巴巴一句「进行中，请等待完成」，
+            # 任务日志又是空的（check 就是），用户看不出到底要等多久。
+            age = time.time() - (info.get('created_at') or time.time())
+            mins = int(age // 60)
+            return jsonify({'error': f'任务 {tid} 进行中（{info.get("status")}，已跑 {mins} 分钟），请等待完成后再发新任务',
+                            'task_id': tid, 'busy': True, 'running_minutes': mins,
+                            'created_at': info.get('created_at')}), 409
     # ② 必填参数校验
     req = _RUN_REQUIRED.get(p)
     if req:
@@ -2247,12 +2263,44 @@ def check_report():
 @api_bp.route('/check_report/refresh', methods=['POST'])
 def check_report_refresh():
     """异步运行 finhack check（~2min），刷新 check_report.json。返回 task_id。"""
+    import io
     from finhack.server.default.tasks import create_task
+
+    class _Tee(io.TextIOBase):
+        """把 check 的 stdout 逐行转发到 loguru。
+
+        【2026-12-22】check 用 print 输出，原来整个吞进 StringIO →
+        任务抽屉从头到尾空白。它又要扫全项目（本项目 180 万个因子文件，实测十几分钟），
+        空白的抽屉 + 占着单飞锁 = 用户看到「按采集没反应」。
+        """
+
+        def __init__(self, orig):
+            self._orig = orig
+            self._buf = ''
+
+        def write(self, s):
+            try:
+                from loguru import logger as _l
+                self._buf += s
+                while '\n' in self._buf:
+                    line, self._buf = self._buf.split('\n', 1)
+                    if line.strip():
+                        _l.info(line)
+            except Exception:
+                pass
+            return len(s)
+
+        def flush(self):
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
 
     def _run_check():
         import io as _io
         from finhack.check.default.default_check import DefaultCheck
         from runtime.constant import BASE_DIR
+        from loguru import logger as _l
 
         class _A:
             target = 'all'
@@ -2261,9 +2309,11 @@ def check_report_refresh():
         os.chdir(BASE_DIR)
         c = DefaultCheck(_A())
         _old = sys.stdout
-        sys.stdout = _io.StringIO()
+        sys.stdout = _Tee(_old)
         try:
+            _l.info('[check] 开始健康检查（全项目扫描，本项目因子多时需要十分钟以上）')
             c.run()
+            _l.info('[check] 完成，检查报告已写入 data/reports/check_report.json')
         finally:
             sys.stdout = _old
             os.chdir(_cwd)
