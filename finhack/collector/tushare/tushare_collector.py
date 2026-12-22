@@ -1489,7 +1489,17 @@ class TushareCollector:
         return missing_dates
 
     def _check_data_quality(self, table_name, trading_dates):
-        """检查数据质量，识别ts_code数量异常变化"""
+        """检查数据质量，识别ts_code数量异常变化
+
+        【2026-12-22 性能修复】原来对每个交易日单独发一次
+        `SELECT COUNT(DISTINCT ts_code) ... WHERE trade_date = '...'`：
+        astock_index_daily 有 3752 万行且没有 trade_date 索引（索引只在行情写入路径建，
+        指数日线表没走到），单日实测 53.56 秒 → 2426 个交易日 = 36 小时，
+        `collector fix` 看起来就像卡死（本机实测：45 分钟才走 50/2426）。
+        完整性检查（_check_missing_data）早就是一条 IN(...) GROUP BY 的批量查询，
+        这里改成同样的批量口径：一次扫描拿到所有日期的计数，后面照旧逐日比较，口径不变。
+        批量查询失败时退回原来的逐日查询（行为完全不变）。
+        """
         warnings = []
         
         try:
@@ -1503,13 +1513,32 @@ class TushareCollector:
             
             Log.logger.info(f"开始数据质量检查...")
             
+            # ① 批量取各交易日的 ts_code 数（一次扫描；失败则 counts=None → 逐日回退）
+            counts = {}
+            try:
+                if trading_dates:
+                    dates_str = "','".join(trading_dates)
+                    batch_sql = (f"SELECT trade_date, COUNT(DISTINCT ts_code) as count "
+                                 f"FROM {table_name} WHERE trade_date IN ('{dates_str}') GROUP BY trade_date")
+                    rows = DB.select_to_list(batch_sql, self.db)
+                    for row in (rows or []):
+                        counts[str(row['trade_date'])] = int(row['count'] or 0)
+                    Log.logger.info(f"批量取数完成：{len(counts)} 个交易日有数据")
+            except Exception as e:
+                Log.logger.error(f"批量检查 {table_name} 数据质量时出错: {str(e)}，回退到逐个检查")
+                counts = None
+            
             for i, trade_date in enumerate(trading_dates):
-                sql = f"SELECT COUNT(DISTINCT ts_code) as count FROM {table_name} WHERE trade_date = '{trade_date}'"
                 try:
-                    result = DB.select_to_list(sql, self.db)
-                    if result:
-                        current_count = result[0]['count']
-                        
+                    if counts is None:
+                        # 回退路径：逐日查询（与原来的行为一致）
+                        sql = f"SELECT COUNT(DISTINCT ts_code) as count FROM {table_name} WHERE trade_date = '{trade_date}'"
+                        result = DB.select_to_list(sql, self.db)
+                        current_count = result[0]['count'] if result else None
+                    else:
+                        current_count = counts.get(trade_date)
+                    
+                    if current_count is not None:
                         if prev_count is not None and current_count > 0 and prev_count > 0:
                             # 计算变化百分比
                             change_percent = abs(current_count - prev_count) / prev_count
