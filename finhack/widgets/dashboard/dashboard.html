@@ -2112,7 +2112,7 @@ select.fh-input{cursor:pointer;appearance:none;background-image:url("data:image/
         <span class="text-xs text-muted ml-auto">缺省=全市场全频率 · 耗时任务，日志见底部抽屉</span>
       </div>
       <div class="flex flex-wrap items-end gap-2">
-        <div><label class="text-[10px] text-muted block mb-1">市场</label><select class="inp !py-1.5 !px-2 text-xs" v-model="ops.kcMarket" style="width:88px;height:30px;-webkit-appearance:auto"><option value="all">all</option><option v-for="m in hubMarketOpts" :key="m" :value="m">{{m}}</option></select></div>
+        <div><label class="text-[10px] text-muted block mb-1">市场</label><select class="inp !py-1.5 !px-2 text-xs" v-model="ops.kcMarket" style="width:88px;height:30px;-webkit-appearance:auto"><option value="all">all</option><option v-for="m in markets" :key="m.market" :value="m.market">{{m.market}}</option></select></div>
         <div><label class="text-[10px] text-muted block mb-1">频率</label><select class="inp !py-1.5 !px-2 text-xs" v-model="ops.kcFreq" style="width:70px;height:30px;-webkit-appearance:auto"><option value="all">all</option><option value="1d">1d</option><option value="1m">1m</option></select></div>
         <div><label class="text-[10px] text-muted block mb-1">年份</label><input class="inp !py-1.5 !px-2 text-xs tnum" v-model="ops.kcYear" placeholder="空=全部" style="width:76px"></div>
         <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer pb-2"><input type="checkbox" v-model="ops.kcForce" class="!w-3.5 !h-3.5"> 强制重建</label>
@@ -4404,11 +4404,15 @@ async function runCollectorAction(action){
 }
 async function runKlineCache(){
   const body={};
-  if(ops.kcMarket&&ops.kcMarket!=='all')body.market=ops.kcMarket;
-  if(ops.kcFreq&&ops.kcFreq!=='all')body.freq=ops.kcFreq;
-  if(ops.kcYear)body.year=ops.kcYear;
+  // 【2026-12-22】市场下拉曾把 hubMarketOpts 的 {value,label} 对象整个绑给 option：
+  // 选中后 body.market 是个对象 → 服务端 str() 后不匹配 ^[\w,]+$ → 400「invalid market」。
+  // 这里统一归一成字符串再发。
+  const _kcVal=v=>(v&&typeof v==='object')?(v.value||''):v;
+  if(ops.kcMarket&&ops.kcMarket!=='all')body.market=_kcVal(ops.kcMarket);
+  if(ops.kcFreq&&ops.kcFreq!=='all')body.freq=_kcVal(ops.kcFreq);
+  if(ops.kcYear)body.year=String(ops.kcYear).trim();
   if(ops.kcForce)body.force=true;
-  if(!Object.keys(body).length){toast('全市场全频率重建开销大，请至少填一项（或勾选强制）','warning');return;}
+  if(!Object.keys(body).length){toast('全市场全频率重建开销大：请至少选一个市场或频率，或填年份、勾选强制重建','warning');return;}
   const r=await api('run/kline_cache',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(!r.task_id){toast('启动失败: '+(r.error||''),'error');return;}
   task.value={status:'pending',kind:'kline_cache'};

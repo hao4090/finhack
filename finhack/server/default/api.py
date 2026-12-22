@@ -3856,9 +3856,14 @@ def run_kline_cache():
             f'--project_path={BASE_DIR}']
     for k in ('market', 'freq', 'year'):
         if data.get(k):
-            v = str(data[k])
+            raw = data[k]
+            v = str(raw)
             if not re.match(r'^[\w,]+$', v):
-                return jsonify({'error': f'invalid {k}'}), 400
+                # 【2026-12-22】原来只回一句 'invalid market'：dashboard 的市场下拉把
+                # {value,label} 对象整个绑给了 option，选中后 market 是个 dict → str() 变成
+                # "{'value': 'cn_stock', ...}" → 正则不匹配 → 400，用户完全看不出是哪一侧传错了。
+                # 现在把收到的类型和内容回显，直接指向病根。
+                return jsonify({'error': f'invalid {k}: 期望字符串（如 cn_stock），收到 {type(raw).__name__} {v[:80]}'}), 400
             argv.append(f'{k}={v}')
     if data.get('force'):
         argv.append('force=true')
