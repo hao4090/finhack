@@ -206,6 +206,16 @@ class factorAnalyzer():
             _cov_total = len(df)
             _cov_valid = int(df[factor_name].notna().sum()) if _cov_total else 0
             df = df.dropna(subset=[factor_name, 'close', 'open'])
+            # 【2026-12-23】清洗后为空 = 因子在这个市场/区间没有有效值（如 alpha191 在 cn_fund 上
+            # 全是 NaN，或该市场没有 close/open 因子）。原来这里没有早退 → 后面在**空表**上做
+            # groupby.apply：pandas 对空表返回的是 DataFrame（还带着原列），赋给单列 df['return']
+            # 直接抛「Cannot set a DataFrame with multiple columns to the single column return」
+            # （驾驶舱「研究流程」的一键全流程在因子分析这步就崩在这）。
+            # 现在早退并把原因说清楚——静默失败比崩溃危险，但这里该明确报出来而不是抛天书。
+            if df.empty:
+                Log.logger.warning(f"analys: {factor_name} 在 {market}/{freq} 清洗后没有可用数据"
+                                   f"（因子值与价格对齐后全空；该因子可能不适用于这个市场）")
+                return False
 
             desc = df[factor_name].describe()
             if 'mean' in desc and desc.get('mean') == desc.get('max'):
@@ -238,7 +248,15 @@ class factorAnalyzer():
                     except Exception:
                         pass
                     return ret
-                df['return'] = df.groupby(c_col, group_keys=False).apply(_fwd_ret)
+                _ret = df.groupby(c_col, group_keys=False).apply(_fwd_ret)
+                # pandas 各版本对 groupby.apply 的返回类型不一致（空表 → DataFrame；个别版本
+                # 会把分组列带进来）——统一压成 Series 再赋给单列，别让形状问题变成天书报错。
+                if isinstance(_ret, pd.DataFrame):
+                    if _ret.shape[1] != 1:
+                        raise ValueError(f"groupby.apply 返回了 {_ret.shape[1]} 列，期望 1 列"
+                                         f"（因子 {factor_name} / {market}）")
+                    _ret = _ret.iloc[:, 0]
+                df['return'] = _ret
                 # return 层再清一次 inf（前视窗口跨行取脏 open 的残留）
                 df['return'] = df['return'].replace([np.inf, -np.inf], np.nan)
                 df_tmp = df.dropna(subset=['return']).copy()
