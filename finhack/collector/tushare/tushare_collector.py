@@ -56,6 +56,9 @@ class TushareCollector:
         # 不传环境变量时行为完全不变；SQLite 单文件写入是串行瓶颈，线程太多只是让写锁
         # 超时变多，并不会变快（本机实测 20 线程 x 2 个采集器实例 = 写锁超时）。
         self.max_concurrent_threads = int(os.environ.get('FINHACK_COLLECTOR_THREADS') or 20)
+        # 【2026-12-23】修复「这个日期根本取不到」时记成「已知缺口」的门槛：同一张表的同一个日期
+        # 连续修不好这么多次，之后的 fix 直接跳过它（不再请求、也不再计入熔断）。
+        self.FIX_GAP_AFTER = 3
         self._join_grace = 300              # 【v19 S2】过了最大运行时间后再等这么多秒（单测可调小）
         # 用于跟踪各个数据表的获取状态
         self.dependency_status = {
@@ -1167,6 +1170,7 @@ class TushareCollector:
                 return False
             self.abort_reason = ''
             self._fix_fail_streak = 0
+            self._fix_skipped_gap_count = 0     # 【2026-12-23】本轮因「已知缺口」跳过的日期数
             
             # 定义数据映射关系
             data_mappings = {
@@ -1662,6 +1666,12 @@ class TushareCollector:
             if self.abort_reason:
                 failed_dates.append(trade_date)
                 continue
+            if self._is_fix_known_gap(table_name, trade_date):
+                # 【2026-12-23】已确认取不到的日期：直接跳过，不再浪费 2 次重试
+                failed_dates.append(trade_date)
+                self._fix_skipped_gap_count += 1
+                Log.logger.info(f"日期 {trade_date}（表 {table_name}）此前已确认取不到，跳过（不再请求）")
+                continue
             retry_count = 0
             max_retries = 2  # 质量异常修复减少重试次数
             success = False
@@ -1689,6 +1699,7 @@ class TushareCollector:
                         result = DB.select_to_list(sql, self.db)
                         if result and result[0]['count'] > 0:
                             fixed_dates.append(trade_date)
+                            self._clear_fix_gap(table_name, trade_date)
                             Log.logger.info(f"成功修复质量异常日期 {trade_date} 的数据")
                             break
                         else:
@@ -1708,8 +1719,56 @@ class TushareCollector:
             if not success:
                 failed_dates.append(trade_date)
                 Log.logger.error(f"修复质量异常日期 {trade_date} 失败，已重试 {max_retries} 次")
+                # 【2026-12-23】接口本身不支持按历史日期取数时，这个日期永远补不上：
+                # 记成已知缺口，之后的 fix 直接跳过它。
+                if not self.abort_reason and not self._method_supports_date(method_name):
+                    self._note_fix_gap(table_name, trade_date, '接口不支持按历史日期取数')
         
         return fixed_dates, failed_dates
+
+    @staticmethod
+    def _method_supports_date(method_name):
+        """这个接口能不能按指定的历史日期取数。
+
+        【2026-12-23】_fix_single_date_data 里只有 fx_daily / daily / daily_basic 走「带日期」的取法，
+        其它接口的兜底是「取最新数据」——拿不到请求的那一天是必然的（2026-12-22 实测：
+        index_daily 修 20181023 时接口返回的是当天数据，那个日期永远补不上），
+        不是数据源出问题。这种失败不该计入熔断，否则连续 10 天这样的缺口会把整轮修复
+        中断掉，后面的市场 / 表再也轮不到（实测一轮只跑到 cn_cb 就中止）。
+        """
+        return str(method_name or '').lower() in ('daily', 'daily_basic', 'fx_daily')
+
+    def _is_fix_known_gap(self, table_name, trade_date):
+        """这个日期是不是已经确认「取不到」（连续失败 FIX_GAP_AFTER 次）。
+
+        与采集侧共用同一份记录（CHECKPOINT_DIR/collector_failed_dates.json，键 fix_{表名}），
+        但门槛用本类自己的 FIX_GAP_AFTER。
+        """
+        try:
+            from finhack.collector.tushare.astockprice import tsAStockPrice
+            data = tsAStockPrice._load_failed_dates().get(f"fix_{table_name}", {})
+            return int(data.get(trade_date, 0)) >= self.FIX_GAP_AFTER
+        except Exception:
+            return False
+
+    def _note_fix_gap(self, table_name, trade_date, reason):
+        """记一次「这个日期取不到」，返回累计次数（与采集侧的已知缺口同一份记录）。"""
+        try:
+            from finhack.collector.tushare.astockprice import tsAStockPrice
+            n = tsAStockPrice.note_failure('fix', table_name, trade_date)
+            Log.logger.info(f"日期 {trade_date}（表 {table_name}）第 {n} 次取不到：{reason}")
+            return n
+        except Exception as e:
+            Log.logger.debug(f"记录已知缺口失败: {str(e)}")
+            return 0
+
+    def _clear_fix_gap(self, table_name, trade_date):
+        """这一天修好了：清掉它的已知缺口计数。"""
+        try:
+            from finhack.collector.tushare.astockprice import tsAStockPrice
+            tsAStockPrice.clear_failure('fix', table_name, trade_date)
+        except Exception:
+            pass
 
     def _fix_missing_dates(self, collector_class, method_name, missing_dates, table_name):
         """修复缺失日期的数据"""
@@ -1738,6 +1797,13 @@ class TushareCollector:
                 # 【v19 N1】鉴权 / 额度已失效：剩下的日期不再请求，记为失败让汇总看得见
                 failed_dates.append(trade_date)
                 continue
+            if self._is_fix_known_gap(table_name, trade_date):
+                # 【2026-12-23】之前已确认这个日期取不到（接口不支持按历史日期取数）：
+                # 直接跳过，不再请求也不计入熔断，让这一轮把剩下的市场和表跑完。
+                failed_dates.append(trade_date)
+                self._fix_skipped_gap_count += 1
+                Log.logger.info(f"日期 {trade_date}（表 {table_name}）此前已确认取不到，跳过（不再请求）")
+                continue
             retry_count = 0
             max_retries = 3
             success = False
@@ -1764,6 +1830,7 @@ class TushareCollector:
                         result = DB.select_to_list(sql, self.db)
                         if result and result[0]['count'] > 0:
                             fixed_dates.append(trade_date)
+                            self._clear_fix_gap(table_name, trade_date)
                             Log.logger.info(f"成功修复日期 {trade_date} 的数据")
                             break
                         else:
@@ -1788,11 +1855,23 @@ class TushareCollector:
                 # 【v19 N1】采集类的方法会自己吞掉异常、只返回 False：失败后用一次最基础的请求确认
                 # token / 额度是否还可用，不可用就立刻停（不再对剩下的几千个日期各重试 3 次）；
                 # 网络 / 数据源持续异常（连续 10 个日期失败）也停，与 akshare 采集器的熔断阈值一致。
-                self._fix_fail_streak += 1
+                # 【2026-12-23】熔断只针对「本来能取到、现在取不到了」的情况（网络/限流/数据源抖动）：
+                # 接口本身不支持按历史日期取数时，那个日期永远补不上，失败是必然的——记成已知缺口，
+                # 不计入熔断，否则连续 10 天这样的缺口就把整轮修复中断，后面的市场/表再也轮不到。
                 if not self.abort_reason:
                     self.abort_reason = self._token_problem()
-                if not self.abort_reason and self._fix_fail_streak >= 10:
-                    self.abort_reason = f'连续 {self._fix_fail_streak} 个日期修复失败（数据源 / 网络持续异常）'
+                if self.abort_reason:
+                    self._fix_fail_streak += 1
+                elif not self._method_supports_date(method_name):
+                    n = self._note_fix_gap(table_name, trade_date, '接口不支持按历史日期取数')
+                    if n >= self.FIX_GAP_AFTER:
+                        Log.logger.warning(f"日期 {trade_date}（表 {table_name}）已 {n} 次取不到，"
+                                           f"按已知缺口处理：以后的 fix 直接跳过它")
+                    self._fix_fail_streak = 0
+                else:
+                    self._fix_fail_streak += 1
+                    if self._fix_fail_streak >= 10:
+                        self.abort_reason = f'连续 {self._fix_fail_streak} 个日期修复失败（数据源 / 网络持续异常）'
             else:
                 self._fix_fail_streak = 0
 
@@ -1904,6 +1983,9 @@ class TushareCollector:
         print(f"  总修复成功数: {total_fixed}")
         print(f"  总修复失败数: {total_failed}")
         print(f"  总质量警告数: {total_warnings}")
+        skipped_gap = getattr(self, '_fix_skipped_gap_count', 0)
+        if skipped_gap:
+            print(f"  其中「已知缺口」直接跳过（接口不支持按历史日期取数）: {skipped_gap}")
         
         if total_quality_fixed > 0:
             print(f"  质量修复成功数: {total_quality_fixed}")
