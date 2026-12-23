@@ -754,6 +754,28 @@ def run_train():
     return jsonify({'task_id': task_id})
 
 
+def _last_model_id():
+    """项目里最近一次训练留下的 model_id（data/cache/last_model_id.txt）；没有就返回空串。
+
+    【2026-12-23】驾驶舱「一键验证」原来不传 model_id，ml_topn 这类「按模型预测选股」的策略
+    在 initialize 里直接抛 ValueError，任务失败但提示不友好。这里给一层兜底：请求没带 model_id
+    时用最近训练出来的模型；文件不存在 / 内容不像 md5 就返回空，由策略自己报「需要 model_id」。
+    """
+    try:
+        from finhack.library.runtime_paths import data_dir
+        d = data_dir()
+        if not d:
+            return ''
+        p = os.path.join(d, 'cache', 'last_model_id.txt')
+        if not os.path.exists(p):
+            return ''
+        with open(p, encoding='utf-8') as fh:
+            mid = fh.read().strip()
+        return mid if re.fullmatch(r'[0-9a-f]{32}', mid) else ''
+    except Exception:
+        return ''
+
+
 @api_bp.route('/run/backtest', methods=['POST'])
 def run_backtest():
     """回测。vendor=backtest（默认）走 in-process 引擎（进度/净值实时解析）；
@@ -763,6 +785,11 @@ def run_backtest():
     from finhack.server.default.tasks import create_task
     data = request.json or {}
     vendor = str(data.get('vendor', 'backtest') or 'backtest')
+    # 【2026-12-23】没传 model_id 就用项目里最近训练的模型（见 _last_model_id）
+    if not data.get('model_id'):
+        mid = _last_model_id()
+        if mid:
+            data['model_id'] = mid
     if vendor == 'backtest':
         from finhack.api.functional import backtest
         task_id = create_task(backtest, **data)

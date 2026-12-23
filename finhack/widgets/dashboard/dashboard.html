@@ -3706,7 +3706,17 @@ async function verifyMatrix(){
   if(!confirm(`一键验证（约 2-5 分钟）：\n1. Native 回测 ${st}（${conf.start||'默认区间'}）\n2. rqalpha 外部引擎同配置回测\n3. 自动对账（verdict 三分类）\n\n串行执行，完成后通知。确认发起？`))return;
   vmx.running=true;
   try{
-    const body={strategy:st,market:mk,freq:conf.freq||'1d',start_date:conf.start||'2024-01-01',end_date:conf.end||'2024-06-30',vendor:'backtest'};
+    // 【2026-12-23】原来这里只发 strategy/market/freq/区间，model_id / universe / params 全丢 →
+    // ml_topn 这类「必须选模型」的策略在 initialize 里直接抛 ValueError，任务失败（界面提示「验证中断」）。
+    // 改成跟「跑回测」按钮（runBacktest）取同一份回测中心表单配置；表单与 hub 选择不一致时只带公共字段。
+    const body={strategy:st,market:mk,freq:conf.freq||bt.freq||'1d',start_date:conf.start||bt.start||'2024-01-01',end_date:conf.end||bt.end||'2024-06-30',vendor:'backtest'};
+    if(bt.strategy===st&&bt.market===mk){
+      if(bt.model_id)body.model_id=bt.model_id;
+      if(bt.universe)body.universe=bt.universe.split(/[,\s]+/).filter(Boolean).join(',');
+      if(bt.params){try{JSON.parse(bt.params)}catch(e){toast('策略参数 JSON 格式错误','error');return;}body.params=bt.params;}
+      if(bt.cash)body.cash=Number(bt.cash);
+      if(bt.benchmark)body.benchmark=bt.benchmark;
+    }
     vmx.step='1/3 Native';const r1=await api('run/backtest',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r1.task_id)throw new Error(r1.error||'native 发起失败');
     await _vmxWait(r1.task_id);
