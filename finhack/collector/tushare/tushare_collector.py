@@ -1171,6 +1171,8 @@ class TushareCollector:
             self.abort_reason = ''
             self._fix_fail_streak = 0
             self._fix_skipped_gap_count = 0     # 【2026-12-23】本轮因「已知缺口」跳过的日期数
+            self._fix_last_result_empty = False  # 【2026-12-23】上一次取数是「查得到但没数据」
+            self._fix_fail_contexts = []         # 【2026-12-23】本轮连续失败涉及到的「表 / 方法」
             
             # 定义数据映射关系
             data_mappings = {
@@ -1213,6 +1215,13 @@ class TushareCollector:
                 'fx_daily': {
                     'calendar': None,  # 外汇没有日历，每天都有数据
                     'collector_class': tsFX,
+                    # 【2026-12-23】fx_daily 跳过「记录数突变」质量检查：
+                    # 这张表逐日的 ts_code 集合本来就大幅变化（实测同一天 101 个 vs 272 个，
+                    # 少的只是美股 / 港股那部分品种），「变化超过 10%」天天都报。
+                    # 更要紧的是质量修复是「先删再取」：删掉当天 272 行、按单日期只取回 122 行，
+                    # 表被越修越瘦（实测 20261221 的 101 个代码是 20261217 那 272 个的子集）。
+                    # 外汇这个项目用不上（项目脚本里没有 fx / global_forex），跳过比修划算。
+                    'skip_quality_check': True,
                     'table_method_mappings': {
                         'fx_daily': 'fx_daily'
                     }
@@ -1374,8 +1383,17 @@ class TushareCollector:
                 fix_result['missing_days'].extend(missing_dates)
                 
                 # 检查数据质量（ts_code数量变化）
-                quality_warnings = self._check_data_quality(table_name, trading_dates)
-                fix_result['quality_warnings'].extend(quality_warnings)
+                # 【2026-12-23】某些市场按配置跳过整个质量检查 + 质量修复：
+                # fx_daily 的逐日 ts_code 数本来就是大幅跳动的（101 / 181 / 272 都有），
+                # 「记录数突变」全是误报；而质量修复是「先删再取」——单日期接口只回一部分，
+                # 修一次就把当天删成更少（实测 20261221 的 101 个代码是 20261217 那 272 个的子集）。
+                if config.get('skip_quality_check'):
+                    Log.logger.info(f"{market_type}: 表 {table_name} 按配置跳过数据质量检查与质量修复")
+                    print(f"  - {market_type}/{table_name}: 按配置跳过质量检查与质量修复")
+                    quality_warnings = []
+                else:
+                    quality_warnings = self._check_data_quality(table_name, trading_dates)
+                    fix_result['quality_warnings'].extend(quality_warnings)
                 
                 # 修复缺失的数据
                 if missing_dates:
@@ -1738,6 +1756,19 @@ class TushareCollector:
         """
         return str(method_name or '').lower() in ('daily', 'daily_basic', 'fx_daily')
 
+    @staticmethod
+    def _method_empty_is_permanent(method_name):
+        """这个接口「按日期取回空」是不是就说明那天本来就没数据。
+
+        【2026-12-23】fx_daily 的日历是按工作日生成的（外汇没有官方日历），
+        其中包含元旦 / 春节 / 圣诞这些外汇休市日——tushare 按这些日期查 fx_daily
+        必然返回空。实测 20191225 / 20200101 / 20201225 / 20210101 等 10 个日期全是空，
+        被当成「数据源异常」连续计数 → 攒到 10 次就熔断，把整轮修复掐断。
+        空结果 = 那天本来就没数据 = 已知缺口（记下来、以后直接跳过），不计入熔断；
+        真正的请求异常（抛错、token / 额度失效）才算数据源问题，照旧熔断。
+        """
+        return str(method_name or '').lower() == 'fx_daily'
+
     def _is_fix_known_gap(self, table_name, trade_date):
         """这个日期是不是已经确认「取不到」（连续失败 FIX_GAP_AFTER 次）。
 
@@ -1858,30 +1889,76 @@ class TushareCollector:
                 # 【2026-12-23】熔断只针对「本来能取到、现在取不到了」的情况（网络/限流/数据源抖动）：
                 # 接口本身不支持按历史日期取数时，那个日期永远补不上，失败是必然的——记成已知缺口，
                 # 不计入熔断，否则连续 10 天这样的缺口就把整轮修复中断，后面的市场/表再也轮不到。
+                # 【2026-12-23】查得到但「返回空」也是同一性质：那天本来就没数据（fx_daily 的休市日），
+                # 记成已知缺口、不计入熔断；只有真正抛错（网络/token/额度）才当数据源问题。
                 if not self.abort_reason:
                     self.abort_reason = self._token_problem()
                 if self.abort_reason:
                     self._fix_fail_streak += 1
+                    self._note_fix_fail_context(table_name, method_name)
                 elif not self._method_supports_date(method_name):
                     n = self._note_fix_gap(table_name, trade_date, '接口不支持按历史日期取数')
                     if n >= self.FIX_GAP_AFTER:
                         Log.logger.warning(f"日期 {trade_date}（表 {table_name}）已 {n} 次取不到，"
                                            f"按已知缺口处理：以后的 fix 直接跳过它")
-                    self._fix_fail_streak = 0
+                    self._reset_fix_fail_streak()
+                elif (self._method_empty_is_permanent(method_name)
+                      and getattr(self, '_fix_last_result_empty', False)):
+                    n = self._note_fix_gap(table_name, trade_date, '接口按日期查询返回空（该日期本来就没有数据）')
+                    if n >= self.FIX_GAP_AFTER:
+                        Log.logger.warning(f"日期 {trade_date}（表 {table_name}）已 {n} 次取不到，"
+                                           f"按已知缺口处理：以后的 fix 直接跳过它")
+                    self._reset_fix_fail_streak()
                 else:
                     self._fix_fail_streak += 1
+                    self._note_fix_fail_context(table_name, method_name)
                     if self._fix_fail_streak >= 10:
-                        self.abort_reason = f'连续 {self._fix_fail_streak} 个日期修复失败（数据源 / 网络持续异常）'
+                        self.abort_reason = (f'连续 {self._fix_fail_streak} 个日期修复失败'
+                                             f'（{self._fix_fail_context_text()}；数据源 / 网络持续异常）')
             else:
-                self._fix_fail_streak = 0
+                self._reset_fix_fail_streak()
 
             # 短暂等待，避免API限制
             time.sleep(0.5)
         
         return fixed_dates, failed_dates
 
+    def _note_fix_fail_context(self, table_name, method_name):
+        """【2026-12-23】记下这一轮连续失败涉及到的「表 / 方法」。
+
+        熔断的计数是跨表累加的（一个市场失败 5 个日期、换张表再失败 5 个也算连续 10 个），
+        只报最后一张表会让人误判是哪张表出的问题。这里把本轮涉及的都攒起来，
+        熔断时一次性点名，中止原因里直接写明是哪个表 / 哪个方法出的问题。
+        """
+        ctx = f'{table_name} / {method_name}'
+        contexts = getattr(self, '_fix_fail_contexts', None)
+        if contexts is None:
+            contexts = []
+            self._fix_fail_contexts = contexts
+        if ctx not in contexts:
+            contexts.append(ctx)
+        return ctx
+
+    def _fix_fail_context_text(self):
+        """本轮连续失败涉及的「表 / 方法」清单（一行写清）。"""
+        contexts = getattr(self, '_fix_fail_contexts', None) or []
+        if not contexts:
+            return '未记录'
+        return '、'.join(contexts)
+
+    def _reset_fix_fail_streak(self):
+        """连续失败计数归零：成功修好 / 记成已知缺口都算「不再是连续失败」。
+
+        同时清掉本轮攒的表 / 方法清单——下一段连续失败是另一件事。
+        """
+        self._fix_fail_streak = 0
+        self._fix_fail_contexts = []
+
     def _fix_single_date_data(self, collector_class, method_name, trade_date, table_name):
         """修复单个日期的数据，使用特殊的历史数据获取方法"""
+        # 【2026-12-23】每次调用先清掉「上次是不是空结果」的标记：
+        # 这个标记只对当次调用负责，不能带到下一个表 / 下一个接口上。
+        self._fix_last_result_empty = False
         try:
             # 对于大多数Tushare API方法，需要使用特殊的按日期获取方式
             # 这里需要根据不同的方法使用不同的策略
@@ -1902,11 +1979,17 @@ class TushareCollector:
                             adapter = DB.get_adapter(self.db)
                             adapter.to_sql(df, table_name, if_exists='append')
                             Log.logger.debug(f"成功获取并写入 {trade_date} 的外汇数据，共 {len(df)} 条记录")
+                            self._fix_last_result_empty = False
                             return True
                         else:
+                            # 【2026-12-23】查得到但没数据 = 那天本来就没数据（不是请求失败）。
+                            # 标记出来，让调用方记成「已知缺口」而不是当成数据源异常去熔断。
+                            self._fix_last_result_empty = True
                             Log.logger.warning(f"日期 {trade_date} 的外汇数据为空")
                             return False
                     except Exception as e:
+                        # 【2026-12-23】真正抛错（网络 / token / 额度）才算数据源问题。
+                        self._fix_last_result_empty = False
                         Log.logger.error(f"获取日期 {trade_date} 的外汇数据时出错: {str(e)}")
                         self._note_api_error(e)
                         return False
