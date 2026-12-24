@@ -172,12 +172,21 @@ class factorAnalyzer():
 
             if df is None or df.empty:
                 df = factorManager.loadFactors(
-                    matrix_list=['close', 'open', factor_name],
+                    # 【2026-12-24】去重：被分析的因子名可能就是 close/open 本身
+                    # （因子库里就有 close / open / high / low 这类价格派生因子），
+                    # 原样写 ['close','open',factor_name] 会让列名重复 →
+                    # df[factor_name] 变成多列 DataFrame → int(df[factor_name].notna().sum())
+                    # 抛 "cannot convert the series to <class 'int'>" → 分析直接失败。
+                    matrix_list=list(dict.fromkeys(['close', 'open', factor_name])),
                     code_list=code_list, market=market, freq=freq,
                     start_date=start_date, end_date=end_date)
             if df is None or df.empty:
                 Log.logger.warning(f"analys: {factor_name} 数据为空")
                 return False
+            # 外部传入的 df 也可能带重复列（批量分析时一块里含 close + 因子名就叫 close 的情况）
+            # → 同样会让 df[factor_name] 变成多列。保留第一列（同一份价格数据，取哪列都一样）。
+            if df.columns.duplicated().any():
+                df = df.loc[:, ~df.columns.duplicated()]
 
             lvl0 = df.index.names[0]
             t_col, c_col = ('time', 'code') if lvl0 == 'time' else ('trade_date', 'ts_code')
@@ -219,6 +228,10 @@ class factorAnalyzer():
 
             desc = df[factor_name].describe()
             if 'mean' in desc and desc.get('mean') == desc.get('max'):
+                # 【2026-12-24】常量因子（均值=最大值）原来静默 return False，
+                # 驾驶舱里表现为「未分析」但没有任何原因说明 —— 说清楚再退。
+                Log.logger.warning(f"analys: {factor_name} 在 {market}/{freq} 是常量因子"
+                                   f"（均值=最大值={desc.get('max')}），没有横截面差异，IC 无意义，跳过入库")
                 if factor_name != 'alpha' and table:
                     _db_exec(f"update finhack.factors_list set check_type=14, status='acvivate' where factor_name='{factor_name}'", 'finhack')
                 return False
