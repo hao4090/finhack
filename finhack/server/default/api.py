@@ -164,12 +164,23 @@ def factor_data():
 def analysis():
     """分析结果（MySQL factors_analysis，按 market/freq 过滤，不传则全部）。
     同因子可能多条记录（不同 source/days/区间 各有独立 hash）→ 窗口函数按
-    (factor_name, market, freq) 取 score 最高一条，榜单一行一因子。"""
+    (factor_name, market, freq) 取 score 最高一条，榜单一行一因子。
+
+    【2026-12-24】原来写死 LIMIT 200 —— 因子库批量分析后有 300+ 个因子，
+    排名 200 名之后的因子在驾驶舱「因子管理」表里仍显示「未分析」
+    （该表的 IC 列读的就是这个数组），榜单也只剩前 200 条。
+    现在默认 1000 条（够覆盖整个因子库），可用 ?limit= 调。
+    """
     from finhack.library.db import DB
     import re
     try:
         market = request.args.get('market')
         freq = request.args.get('freq')
+        try:
+            limit = int(request.args.get('limit', 1000))
+        except (TypeError, ValueError):
+            limit = 1000
+        limit = max(1, min(limit, 5000))
         where = []
         if market and re.match(r'^\w+$', market):
             where.append(f"`market`='{market}'")
@@ -182,7 +193,7 @@ def analysis():
             f"  SELECT *, ROW_NUMBER() OVER (PARTITION BY factor_name, market, freq "
             f"  ORDER BY score DESC) rn"
             f"  FROM factors_analysis {where_clause}"
-            f") t WHERE rn=1 ORDER BY score DESC LIMIT 200", 'finhack')
+            f") t WHERE rn=1 ORDER BY score DESC LIMIT {limit}", 'finhack')
         if df is None or df.empty:
             return jsonify([])
         return nj(df.fillna('').to_dict('records'))
