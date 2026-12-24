@@ -178,6 +178,22 @@ def train(factor_list, market='cn_stock', freq='1d', start_date='', valid_date='
         processors=kwargs.get('processors') or None)
 
 
+def _normalize_bt_date(d):
+    """回测日期口径归一：8 位紧凑日期（20210101）→ 带横线（2021-01-01）。
+
+    【2026-12-24】驾驶舱「一键全流程」的 trader 步把 'YYYYMMDD' 原样透传给回测引擎，
+    而引擎的日期口径是 'YYYY-MM-DD'（backtest_trader 默认值就是 '2024-01-01'，
+    _generate_calendar_sync 只认 '%Y-%m-%d %H:%M:%S' / '%Y-%m-%d'）
+    → 直接抛「无法解析日期: start_date=20210101, end_date=20220101」，流程到不了回测。
+    这里只转换「正好 8 位纯数字」的紧凑格式，其余（带横线、带时分秒、空值）原样透传，
+    不改默认行为。
+    """
+    s = str(d or '').strip()
+    if len(s) == 8 and s.isdigit():
+        return f'{s[:4]}-{s[4:6]}-{s[6:]}'
+    return s
+
+
 def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
              cash=1000000, account_type=None, project_path=None, vendor='backtest', **kwargs):
     """回测。account_type 自动从 market_context 推断。
@@ -192,6 +208,8 @@ def backtest(strategy, market='cn_stock', freq='1d', start_date='', end_date='',
         at = market_context.get_account_type(market)
         account_type = {'CASH': 'stock', 'FUTURES': 'futures', 'CRYPTO': 'crypto'}.get(at, 'stock')
     proj = project_path or _project_path()
+    start_date = _normalize_bt_date(start_date)
+    end_date = _normalize_bt_date(end_date)
     from finhack.core.command.finhack import main
     import threading
     with _BT_LOCK:
@@ -407,6 +425,31 @@ def backtest_vendor_subprocess(strategy, market='cn_stock', freq='1d', start_dat
     return {'prefix': prefix, 'returncode': proc.returncode, 'vendor': vendor}
 
 
+def _resolve_valid_date(start_date, end_date, valid_date):
+    """训练切分点：必须是 start < valid < end，否则验证集为空 → 训练必挂。
+
+    【2026-12-23】驾驶舱「一键全流程」传的是 start=20210101 / valid=20230601 / end=20220101
+    —— valid 晚于 end，trainer.py 的切分 df_valid = [valid, end) 直接是空表，
+    训练器抛「训练数据为空」，整条流水线到不了回测（换哪个市场都一样）。
+    这里兜底：非法（缺失 / 越界 / 倒置 / 解析不了）就取区间中点；本来合法的一律原样返回（不改默认行为）。
+    """
+    s, e = str(start_date or ''), str(end_date or '')
+    v = str(valid_date or '')
+    if not (s and e):
+        return v
+    if v and s < v < e:
+        return v
+    try:
+        from datetime import datetime
+        sd = datetime.strptime(s, '%Y%m%d')
+        ed = datetime.strptime(e, '%Y%m%d')
+        if ed <= sd:
+            return v
+        return (sd + (ed - sd) / 2).strftime('%Y%m%d')
+    except Exception:
+        return v
+
+
 def run_pipeline(steps=('factor', 'analyze', 'train', 'trader'), market='cn_stock', freq='1d',
                  start_date='', end_date='', valid_date='', factor_task=None, factor_list=None,
                  strategy='ma_cross', code_list=None, **kwargs):
@@ -432,7 +475,11 @@ def run_pipeline(steps=('factor', 'analyze', 'train', 'trader'), market='cn_stoc
                 print(f"[pipeline] analyze {f} 跳过: {e}")
     if 'train' in steps and factor_list:
         print(f"[pipeline] train: {factor_list}")
-        train(factor_list, market, freq, start_date, valid_date or start_date, end_date,
+        _valid = _resolve_valid_date(start_date, end_date, valid_date)
+        if _valid != (valid_date or start_date):
+            print(f"[pipeline] train: 验证集起始日 {valid_date or start_date} 不在 "
+                  f"[{start_date}, {end_date}) 内或倒置，自动改为 {_valid}")
+        train(factor_list, market, freq, start_date, _valid or start_date, end_date,
               **{k: v for k, v in kwargs.items() if k in ('label', 'shift', 'loss')})
     if 'trader' in steps:
         print(f"[pipeline] trader: {strategy}")

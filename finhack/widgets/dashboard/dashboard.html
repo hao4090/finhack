@@ -3955,8 +3955,11 @@ function runStep(id){
 function runPipeline(){
   // S1-B：一键全流程先弹参数摘要确认（原静默用固定窗口跑几分钟，参数错了白跑）
   const m=g.market,f=g.freq;
-  if(!confirm(`一键全流程将执行：\n· 市场/频率：${m} / ${f}\n· 因子计算：alpha191（20210101~20220101）\n· 因子分析：alpha191_001\n· 模型训练：LightGBM（label=abs, shift=10）\n· 策略回测：ma_cross（2021-01-01~2023-06-30）\n\n确认发起？（全程约几分钟，可在任务日志中查看进度）`))return;
-  const body={steps:['factor','analyze','train','trader'],market:m,freq:f,start_date:'20210101',end_date:'20220101',valid_date:'20230601',factor_task:['alpha191'],factor_list:['alpha191_001'],strategy:'ma_cross'};
+  const start='20210101',end='20220101';
+  // 训练切分点必须落在 [start,end) 内：原 valid=20230601 晚于 end → 验证集为空 → 训练必挂
+  const valid='20211001';
+  if(!confirm(`一键全流程将执行：\n· 市场/频率：${m} / ${f}\n· 因子计算：alpha191（${start}~${end}）\n· 因子分析：alpha191_001\n· 模型训练：LightGBM（label=abs, shift=10；训练 ${start}~${valid}，验证 ${valid}~${end}）\n· 策略回测：ma_cross（${start}~${end}）\n\n确认发起？（全程约几分钟，可在任务日志中查看进度）`))return;
+  const body={steps:['factor','analyze','train','trader'],market:m,freq:f,start_date:start,end_date:end,valid_date:valid,factor_task:['alpha191'],factor_list:['alpha191_001'],strategy:'ma_cross'};
   api('run/pipeline',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>{
     if(!r.task_id){toast('启动失败','error');return;}
     pipe.running=true;pipe.log=[];
