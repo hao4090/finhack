@@ -66,6 +66,29 @@ _RUN_REQUIRED = {
     '/api/paper/reconcile': ('run_id',),      # paper 对账：run 必填（bt_prefix 或 baseline 二选一）
 }
 
+# 这些 (路由, 参数) 的「可空」语义：**键必须在 body 里**（防空 body 裸跑），但值允许是空串。
+# 【2026-12-25】挖掘的 prompt 本来就可空：前端输入框写明「可空（GPT/Kimi 方法生效）」，
+# factorMining.openai 也只在 prompt 非空时才追加「补充要求」。原来统一用 not data.get(k)
+# 判缺失 → 空串被当成「没传」→ 用户留空 prompt 点「开始挖掘」必然 400
+# 「缺少必填参数: prompt」（2026-12-25 实测：POST /api/run/mine 带 prompt="" 直接 400）。
+_RUN_REQUIRED_MAY_BE_EMPTY = {('/api/run/mine', 'prompt')}
+
+
+def _missing_required(path, data):
+    """算这个路由缺哪些必填参数。
+
+    规则：键必须在 body 里；除 _RUN_REQUIRED_MAY_BE_EMPTY 里的参数外，值也不能为空。
+    '__any__' 表示 market/freq/year/force 至少显式给一个。
+    """
+    req = _RUN_REQUIRED.get(path)
+    if not req:
+        return []
+    if '__any__' in req:
+        return [] if any(data.get(k) for k in ('market', 'freq', 'year', 'force')) else ['__any__']
+    return [k for k in req
+            if k not in data
+            or (not data.get(k) and (path, k) not in _RUN_REQUIRED_MAY_BE_EMPTY)]
+
 
 @api_bp.before_request
 def _guard_tasks():
@@ -95,7 +118,7 @@ def _guard_tasks():
             if not any(data.get(k) for k in ('market', 'freq', 'year', 'force')):
                 return jsonify({'error': '全市场全频率重建开销大，请至少显式传 market/freq/year/force 之一'}), 400
         else:
-            missing = [k for k in req if not data.get(k)]
+            missing = _missing_required(p, data)
             if missing:
                 return jsonify({'error': f'缺少必填参数: {",".join(missing)}'}), 400
     return None
