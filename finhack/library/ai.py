@@ -41,7 +41,10 @@ class AI:
             raise ValueError(
                 'ai.conf 的 [%s] api_key 为空：先写入密钥再调用 LLM（项目脚本：'
                 'script/set_ai_key.ps1）。空密钥会在 httpx 层报 Illegal header value，'
-                '被 SDK 包成 Connection error，看起来像网络故障。' % section)
+                '被 SDK 包成 Connection error，看起来像网络故障。'
+                '（驾驶舱「因子挖掘」的方法下拉框要与配置段对上：'
+                '[chatgpt] 段配 GPT 方法、[kimi] 段配 Kimi 方法——'
+                '密钥若写在另一段，把方法选成对应的那一项。）' % section)
         return key
 
     def ChatGPT(prompt,model=""):

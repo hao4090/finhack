@@ -40,6 +40,19 @@ class TestRequireKey:
         else:
             raise AssertionError('空密钥应该报错')
 
+    def test_message_points_to_the_other_section(self):
+        """报错要指路：密钥若配在另一段，方法下拉框要选对。"""
+        from finhack.library.ai import AI
+        try:
+            AI._require_key({'api_key': ''}, 'chatgpt')
+        except ValueError as e:
+            msg = str(e)
+            assert '[chatgpt]' in msg, msg
+            assert '[kimi]' in msg, msg
+            assert 'Kimi' in msg, msg
+        else:
+            raise AssertionError('空密钥应该报错')
+
 
 class TestMissingSection:
     """段名不对时要直说，而不是后面 KeyError: 'model'。
