@@ -116,6 +116,25 @@ class factorMining():
                                                   start_date=start_date, end_date=end_date)
                     if df_check.empty:
                         continue
+                    # 【2026-12-25】analys 算前瞻收益要 open/close 两个价，而 get_df 只加载
+                    # 公式自己引用到的列 —— 公式没引用 $open 时 df_check 里根本没有 open，
+                    # 下面 df_check[['open','close']] 直接抛 KeyError，整条公式被静默丢弃
+                    # （实测 P2 那批 12 条里有 7 条不含 $open，白扔 58% 候选）。这里补齐价格列。
+                    _miss_px = [c for c in ('open', 'close') if c not in df_check.columns]
+                    if _miss_px:
+                        try:
+                            _px = factorManager.loadFactors(matrix_list=_miss_px, code_list=code_list,
+                                                           market=market, freq=freq,
+                                                           start_date=start_date, end_date=end_date)
+                            if _px is not None and not _px.empty:
+                                _px = _px[~_px.index.duplicated(keep='first')]
+                                df_check = df_check.sort_index().join(_px.sort_index(), how='left')
+                        except Exception as e:
+                            Log.logger.warning(f"补齐价格列失败(跳过): {str(alpha)[:80]} -> {e}")
+                            continue
+                    if any(c not in df_check.columns for c in ('open', 'close')):
+                        Log.logger.warning(f"缺少 open/close 价格列(跳过): {str(alpha)[:80]}")
+                        continue
                     # calc 求值失败会抛 FormulaEvalError（引擎不再静默返回空）——挖矿候选公式
                     # 质量参差，失败跳过该候选继续循环，不中断整轮挖掘
                     try:
