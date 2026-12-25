@@ -39,3 +39,37 @@ class TestRequireKey:
             assert 'Connection error' in msg, msg
         else:
             raise AssertionError('空密钥应该报错')
+
+
+class TestMissingSection:
+    """段名不对时要直说，而不是后面 KeyError: 'model'。
+
+    【2026-12-25】用户把 [kimi] 段改名成 [MiniMax] → Config.get_config 返回 {}（不抛错），
+    后面 `cfgAI['model']` 才炸 KeyError，看着像代码坏了。
+    """
+
+    def test_missing_section_raises_clear_error(self, monkeypatch):
+        from finhack.library import ai as ai_mod
+        monkeypatch.setattr(ai_mod.Config, 'get_config',
+                            staticmethod(lambda name, section='default': {}))
+        monkeypatch.setattr(ai_mod.Config, 'get_section_list',
+                            staticmethod(lambda name: ['chatgpt', 'MiniMax']))
+        from finhack.library.ai import AI
+        for section in ('kimi', 'chatgpt'):
+            try:
+                AI._cfg(section)
+            except ValueError as e:
+                msg = str(e)
+                assert '[%s]' % section in msg, msg
+                assert 'MiniMax' in msg, msg      # 列出现有段，帮用户对号入座
+                assert 'kimi' in msg, msg
+            else:
+                raise AssertionError('段不存在应该报错：%s' % section)
+
+    def test_existing_section_returned(self, monkeypatch):
+        from finhack.library import ai as ai_mod
+        monkeypatch.setattr(ai_mod.Config, 'get_config',
+                            staticmethod(lambda name, section='default':
+                                         {'base_url': 'u', 'api_key': 'k'} if section == 'kimi' else {}))
+        from finhack.library.ai import AI
+        assert AI._cfg('kimi')['base_url'] == 'u'

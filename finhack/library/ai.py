@@ -12,6 +12,23 @@ class AI:
         return ""
 
     @staticmethod
+    def _cfg(section):
+        """取 ai.conf 的某一段；段名不存在就直说，别让后面 cfgAI['model'] 抛 KeyError。
+
+        【2026-12-25】框架是按段名取配置的：ChatGPT 读 [chatgpt]，Kimi 读 [kimi]。
+        用户把段改名成 [MiniMax] 时，Config.get_config 返回 {}（不抛错），
+        后面 `cfgAI['model']` 才炸成 KeyError: 'model' —— 看着像代码坏了，其实只是段名不对。
+        """
+        cfg = Config.get_config('ai', section)
+        if not cfg:
+            sections = Config.get_section_list('ai')
+            raise ValueError(
+                'ai.conf 里没有 [%s] 段（现有段：%s）。框架按段名取配置：'
+                '非 GPT 端点（MiniMax / moonshot 等 OpenAI 兼容服务）请把配置写在 [kimi] 段里。'
+                % (section, '、'.join(sections) if sections else '无'))
+        return cfg
+
+    @staticmethod
     def _require_key(cfgAI, section):
         """api_key 为空就早点报错，别让 httpx 在发包前抛 'Illegal header value'。
 
@@ -28,7 +45,7 @@ class AI:
         return key
 
     def ChatGPT(prompt,model=""):
-        cfgAI=Config.get_config('ai','chatgpt')
+        cfgAI=AI._cfg('chatgpt')
         
         if model=="":
             model=cfgAI['model']
@@ -52,7 +69,7 @@ class AI:
 
 
     def Kimi(prompt,model=""):
-        cfgAI=Config.get_config('ai','kimi')
+        cfgAI=AI._cfg('kimi')
         
         if model=="":
             model=cfgAI['model']
