@@ -54,7 +54,7 @@ class SQLiteAdapter(DbAdapter):
         """
         self.config = config
         
-        self.db_path = config.get('path', ':memory:')
+        self.db_path = self._resolve_db_path(config.get('path', ':memory:'))
         
         # 高性能模式下的优化配置
         if self.HIGH_PERFORMANCE_MODE:
@@ -73,6 +73,49 @@ class SQLiteAdapter(DbAdapter):
         # 【v24 B180 2026-12-17】父目录不再在实例化时创建，改到「真正要连库」时（_ensure_parent_dir）:
         # 实例化适配器本身不落盘；库文件不存在时读操作直接按「没有」返回（_db_file_missing）。
     
+    @staticmethod
+    def _resolve_db_path(path):
+        """库路径：相对路径按项目目录解析，不按进程当前目录解析。
+
+        【2026-12-25】原来直接用配置里的相对路径，SQLite 按 cwd 解析 →
+        在项目目录之外跑 finhack 的脚本会「静默新建一个空库并把数据写进去」：
+        实测补 44 天指数历史，数据写到了 H:\\Finhack\\data\\db\\tushare.sqlite，
+        而项目库在 D:\\Finhack\\etf-momentum\\data\\db\\tushare.sqlite（写入照样「成功」，退出码 0）。
+        项目里其它路径（DATA_DIR / LOGS_DIR / FACTORS_DIR…）都由 BASE_DIR 派生，库文件也该一致。
+
+        解析顺序（先到先得）：
+          1. 当前目录下那一份的父目录已经存在 → 用它（常规 CLI 与测试都是这种：cwd 就是项目目录）；
+          2. 框架认定的项目目录（runtime.constant.BASE_DIR / FINHACK_PROJECT_PATH）下父目录存在 → 用它
+             （cwd 不是项目时，比如在别处跑脚本）；
+          3. 当前目录像个 finhack 项目 → 用当前目录那份（库还没建出来，父目录随后由写操作创建）；
+          4. 知道项目目录 → 用项目目录那份；
+          5. 都判断不出来 → 保持原来的相对路径（按 cwd 解析，不改变既有行为）。
+        """
+        if not path or path in (':memory:', ''):
+            return path
+        try:
+            if os.path.isabs(path):
+                return path
+            from finhack.library.runtime_paths import project_dir, looks_like_project
+            proj = project_dir()
+        except Exception:
+            proj = None
+        cwd = os.getcwd()
+        cwd_path = os.path.join(cwd, path)
+        proj_path = os.path.join(str(proj), path) if proj else None
+        for cand in (cwd_path, proj_path):
+            if cand and os.path.isdir(os.path.dirname(os.path.abspath(cand))):
+                return cand
+        try:
+            cwd_is_project = looks_like_project(cwd)
+        except Exception:
+            cwd_is_project = False
+        if cwd_is_project:
+            return cwd_path
+        if proj_path:
+            return proj_path
+        return path
+
     def _ensure_parent_dir(self):
         """真正要连库（读已存在的库 / 写入）之前才建父目录。"""
         if self.db_path not in (':memory:', ''):

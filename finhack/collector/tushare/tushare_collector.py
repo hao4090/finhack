@@ -46,6 +46,15 @@ def is_daily_quota_error(msg):
 
 
 class TushareCollector:
+    # 【2026-12-25】tushare 原生就接受 trade_date 的接口：修某一天时直接按那一天取。
+    # 这几个接口原来落进「取最新数据」的兜底（helper.getDataWithLastDate = 删表尾 + 取最新一天），
+    # 造成两次破坏：① 请求的那一天被调用方先 DELETE 掉、兜底又补不回来 → 永久缺口；
+    # ② 兜底每轮都把表内最后一天改写成另一种口径（实测 astock_index_daily 的最后一天被反复
+    # 重写成 9457 行，而那天原本是 10000 行）。
+    # 采集类的方法（daily / daily_basic）自己支持 target_date，走它们自己的单日期修复；
+    # 这里列的是「框架自己的方法没有 target_date、但 tushare 接口接受 trade_date」的那几个。
+    DATE_DIRECT_METHODS = ('fund_daily', 'index_daily', 'cb_daily', 'fut_daily')
+
     def __init__(self,args):
         self.thread_list = []
         self.abort_reason = ''              # 【v19 N1】fix / run 因鉴权、额度中止时的原因（给加载器打印）
@@ -1753,8 +1762,18 @@ class TushareCollector:
         index_daily 修 20181023 时接口返回的是当天数据，那个日期永远补不上），
         不是数据源出问题。这种失败不该计入熔断，否则连续 10 天这样的缺口会把整轮修复
         中断掉，后面的市场 / 表再也轮不到（实测一轮只跑到 cn_cb 就中止）。
+
+        【2026-12-25】fund_daily / index_daily / cb_daily / fut_daily 也归到「能按日期取」这一类：
+        tushare 这四个接口本来就接受 trade_date（实测 pro.index_daily(trade_date='20170308')
+        一次返回当天全部 8396 个指数，pro.fund_daily(trade_date='20261214') 同理）。
+        原来它们落进「取最新数据」的兜底，后果是两次破坏：
+          ① 修 20261214 时先把 fund_daily 这一天删掉，兜底只写表内最后一天 → 这一天永远补不回来；
+          ② 兜底每轮都把表内最后一天改写成另一种口径（astock_index_daily 的最后一天被反复重写成
+             9457 行，那天原本是 10000 行）。
+        这四个接口现在在 _fix_single_date_data 里按 trade_date 直取。
         """
-        return str(method_name or '').lower() in ('daily', 'daily_basic', 'fx_daily')
+        return str(method_name or '').lower() in ('daily', 'daily_basic', 'fx_daily',
+                                                  'fund_daily', 'index_daily', 'cb_daily', 'fut_daily')
 
     @staticmethod
     def _method_empty_is_permanent(method_name):
@@ -1769,16 +1788,30 @@ class TushareCollector:
         """
         return str(method_name or '').lower() == 'fx_daily'
 
-    def _is_fix_known_gap(self, table_name, trade_date):
+    def _is_fix_known_gap(self, table_name, trade_date, method_name=None):
         """这个日期是不是已经确认「取不到」（连续失败 FIX_GAP_AFTER 次）。
 
         与采集侧共用同一份记录（CHECKPOINT_DIR/collector_failed_dates.json，键 fix_{表名}），
         但门槛用本类自己的 FIX_GAP_AFTER。
+
+        【2026-12-25】老记录里没有写「为什么取不到」，只知道「连续失败过」。
+        现在接口能按日期取了（fund_daily / index_daily / cb_daily / fut_daily），
+        当年老缺口记的理由是「接口不支持按历史日期取数」——那个理由已经不成立，
+        继续跳过就等于让这些日期永远补不上（实测 astock_index_daily 的 55 个老缺口日期、
+        fund_daily 的 9 个都卡在这里）。
+        所以：接口现在能按日期取、且「取到空」不是这个接口的常态（fx_daily 的休市日才是）
+        → 老缺口不再挡路，重新试一次；修好了 _clear_fix_gap 会把记录清掉。
         """
         try:
             from finhack.collector.tushare.astockprice import tsAStockPrice
             data = tsAStockPrice._load_failed_dates().get(f"fix_{table_name}", {})
-            return int(data.get(trade_date, 0)) >= self.FIX_GAP_AFTER
+            if int(data.get(trade_date, 0)) < self.FIX_GAP_AFTER:
+                return False
+            if method_name is not None:
+                if (self._method_supports_date(method_name)
+                        and not self._method_empty_is_permanent(method_name)):
+                    return False
+            return True
         except Exception:
             return False
 
@@ -1828,7 +1861,7 @@ class TushareCollector:
                 # 【v19 N1】鉴权 / 额度已失效：剩下的日期不再请求，记为失败让汇总看得见
                 failed_dates.append(trade_date)
                 continue
-            if self._is_fix_known_gap(table_name, trade_date):
+            if self._is_fix_known_gap(table_name, trade_date, method_name):
                 # 【2026-12-23】之前已确认这个日期取不到（接口不支持按历史日期取数）：
                 # 直接跳过，不再请求也不计入熔断，让这一轮把剩下的市场和表跑完。
                 failed_dates.append(trade_date)
@@ -1846,11 +1879,15 @@ class TushareCollector:
                     else:
                         Log.logger.info(f"修复日期 {trade_date} 的数据...")
                     
-                    # 删除该日期的现有数据（如果有）
-                    try:
-                        DB.exec(f"DELETE FROM {table_name} WHERE trade_date = '{trade_date}'", self.db)
-                    except Exception as e:
-                        Log.logger.debug(f"删除日期 {trade_date} 数据时出错: {str(e)}")
+                    # 【2026-12-25】这里不再预删目标日。
+                    # 原来是「先删后取」：取数失败就只剩一天空表，而这条路径根本补不回那一天
+                    # （实测 fund_daily 的 20261214 被这样删掉后一直补不回来；
+                    #  astock_index_daily 的 20170103~20170310 整段 44 个交易日也是这样被吃掉的）。
+                    # 现在每条写入路径自己负责替换那一天：
+                    #   · daily / daily_basic 的单日期修复模式本来就会先删当天再写；
+                    #   · fx_daily 与「按日期直取」那几个接口在写之前删当天；
+                    #   · 兜底路径（接口不支持按日期）由 helper.getLastDateAndDelete 负责删它重写的最后一天。
+                    # 取不到就原样保留旧数据，绝不留下空表。
                     
                     # 使用特殊的按日期修复方法
                     success = self._fix_single_date_data(collector_class, method_name, trade_date, table_name)
@@ -1969,12 +2006,21 @@ class TushareCollector:
                 # 检查是否是外汇数据 - 外汇数据需要特殊处理
                 if 'fx_daily' in method_name.lower():
                     # 对于外汇数据，使用helper的方法按日期获取
-                    from finhack.collector.tushare.helper import tsSHelper
+                    # 【2026-12-25】这里原来有一句局部 import tsSHelper：它把 tsSHelper 变成整个函数的
+                    # 局部变量，下面按日期直取的那个分支就变成「未绑定」→ NameError。模块顶部已经 import 过。
                     # 外汇数据使用特殊的按日期获取方式
                     try:
                         # 调用tsSHelper的按日期获取方法
                         df = self.pro.fx_daily(trade_date=trade_date)
                         if df is not None and not df.empty:
+                            # 【2026-12-25】写之前先删当天：原来由调用方预删目标日，
+                            # 现在预删取消了（预删后取不到就会留下空表），替换当天要在这里做。
+                            deleted = tsSHelper.deleteStrictly(
+                                f"DELETE FROM {table_name} WHERE trade_date = '{trade_date}'", self.db,
+                                what=f"{table_name} 单日期修复 {trade_date}")
+                            if not deleted:
+                                Log.logger.error(f"{table_name}: 日期 {trade_date} 的旧数据没删掉，单日期修复中止")
+                                return False
                             # 直接写入数据库
                             adapter = DB.get_adapter(self.db)
                             adapter.to_sql(df, table_name, if_exists='append')
@@ -1991,6 +2037,44 @@ class TushareCollector:
                         # 【2026-12-23】真正抛错（网络 / token / 额度）才算数据源问题。
                         self._fix_last_result_empty = False
                         Log.logger.error(f"获取日期 {trade_date} 的外汇数据时出错: {str(e)}")
+                        self._note_api_error(e)
+                        return False
+                elif method_name.lower() in self.DATE_DIRECT_METHODS:
+                    # 【2026-12-25】这几个接口 tushare 原生接受 trade_date：直接按目标日期取。
+                    # 原来它们落进下面的兜底（采集类方法 → helper.getDataWithLastDate = 删表尾 + 取最新一天），
+                    # 造成两次破坏：
+                    #   ① 请求的那一天被调用方先 DELETE 掉，兜底只写表内最后一天 → 这一天永远补不回来；
+                    #   ② 兜底每轮都把表内最后一天改写成另一种口径
+                    #      （实测 astock_index_daily 的最后一天被反复重写成 9457 行，那天原本是 10000 行）。
+                    try:
+                        df = getattr(self.pro, method_name.lower())(trade_date=trade_date)
+                        if df is None or df.empty:
+                            # 查得到但没数据 = 那天本来就没数据（不是请求失败）：标出来让调用方记成已知缺口
+                            self._fix_last_result_empty = True
+                            Log.logger.warning(f"日期 {trade_date} 的 {method_name} 按日期查询返回空")
+                            return False
+                        adapter = DB.get_adapter(self.db)
+                        # 只写表里真有的列（接口返回的列可能比表多，比如 futures_daily 的 settle）
+                        get_cols = getattr(adapter, 'get_table_columns', None)
+                        table_cols = get_cols(table_name) if callable(get_cols) else []
+                        if table_cols:
+                            keep = [c for c in df.columns if c in table_cols]
+                            if keep and len(keep) != len(df.columns):
+                                df = df[keep]
+                        # 替换这一天：先删当天再写（不删就会变成两份）
+                        deleted = tsSHelper.deleteStrictly(
+                            f"DELETE FROM {table_name} WHERE trade_date = '{trade_date}'", self.db,
+                            what=f"{table_name} 单日期修复 {trade_date}")
+                        if not deleted:
+                            Log.logger.error(f"{table_name}: 日期 {trade_date} 的旧数据没删掉，单日期修复中止")
+                            return False
+                        adapter.to_sql(df, table_name, if_exists='append')
+                        Log.logger.debug(f"成功获取并写入 {trade_date} 的 {method_name} 数据，共 {len(df)} 条记录")
+                        self._fix_last_result_empty = False
+                        return True
+                    except Exception as e:
+                        self._fix_last_result_empty = False
+                        Log.logger.error(f"获取日期 {trade_date} 的 {method_name} 数据时出错: {str(e)}")
                         self._note_api_error(e)
                         return False
                 else:

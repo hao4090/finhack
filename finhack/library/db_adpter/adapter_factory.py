@@ -80,7 +80,7 @@ class DbAdapterFactory:
                 Log.logger.debug(f"创建DuckDB适配器，连接：{connection_name}")
             elif db_type == 'sqlite':
                 adapter = SQLiteAdapter(dbcfg)
-                Log.logger.debug(f"创建SQLite适配器，连接：{connection_name}")
+                Log.logger.debug(f"创建SQLite适配器，连接：{connection_name}，库文件：{adapter.db_path}")
             elif db_type == 'mysql':
                 # 确保MySQL所需配置都存在
                 required_keys = ['host', 'port', 'user', 'password', 'db', 'charset']
